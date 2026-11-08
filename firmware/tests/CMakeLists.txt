@@ -28,11 +28,13 @@ add_compile_options(-Wall -Wextra -Werror)
 # -----------------------------------------------------------------------------
 set(FW_LIB_SOURCES
     ../modules/common/crc.c
+    ../modules/protocol/referee/frame.c
 )
 
 add_library(fw_under_test STATIC ${FW_LIB_SOURCES})
 target_include_directories(fw_under_test PUBLIC
     ../modules/common
+    ../modules/protocol/referee
 )
 
 # -----------------------------------------------------------------------------
@@ -48,3 +50,4 @@ function(fw_add_test name source)
 endfunction()
 
 fw_add_test(test_crc test_crc.c)
+fw_add_test(test_frame test_frame.c)

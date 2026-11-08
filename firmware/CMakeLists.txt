@@ -104,6 +104,8 @@ set(FW_SOURCES
 
     modules/common/crc.c
 
+    modules/protocol/referee/frame.c
+
     modules/log/log.c
 
     app/main_app.c

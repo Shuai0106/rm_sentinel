@@ -39,6 +39,15 @@ else()
     set(FW_BUILD_EPOCH "0")
 endif()
 
+# git hash 变了要重新生成 build_info.h，否则提交后固件里还是旧 hash
+# 监听 .git/index 与 .git/HEAD：每次 add / commit / checkout 都会触发 reconfigure
+foreach(_gitdep ".git/index" ".git/HEAD")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../${_gitdep}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/../${_gitdep}")
+    endif()
+endforeach()
+
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/config/build_info.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info.h

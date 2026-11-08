@@ -102,6 +102,8 @@ set(FW_SOURCES
 
     drivers/uart/uart_drv.c
 
+    modules/common/crc.c
+
     modules/log/log.c
 
     app/main_app.c

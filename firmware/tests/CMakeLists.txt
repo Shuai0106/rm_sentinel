@@ -1,0 +1,50 @@
+# =============================================================================
+#  firmware/tests/  —— 主机端单元测试（PC 上跑，不依赖任何硬件）
+#
+#  这是一个【独立 CMake 工程】，故意和固件工程分开：
+#  固件工程用 arm-none-eabi 交叉编译，测试工程用本机编译器，
+#  两边互不干扰，也不需要在固件构建里塞条件分支。
+#
+#  用法：
+#      cmake -S firmware/tests -B build_host -G Ninja
+#      cmake --build build_host
+#      ctest --test-dir build_host --output-on-failure
+# =============================================================================
+cmake_minimum_required(VERSION 3.20)
+
+project(fw_host_tests C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE "Debug")
+endif()
+
+add_compile_options(-Wall -Wextra -Werror)
+
+# -----------------------------------------------------------------------------
+#  被测源码（只收纯逻辑模块：不 include HAL、不碰寄存器）
+# -----------------------------------------------------------------------------
+set(FW_LIB_SOURCES
+    ../modules/common/crc.c
+)
+
+add_library(fw_under_test STATIC ${FW_LIB_SOURCES})
+target_include_directories(fw_under_test PUBLIC
+    ../modules/common
+)
+
+# -----------------------------------------------------------------------------
+#  测试目标
+# -----------------------------------------------------------------------------
+enable_testing()
+
+function(fw_add_test name source)
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE fw_under_test)
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+fw_add_test(test_crc test_crc.c)

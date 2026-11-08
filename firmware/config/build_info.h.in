@@ -1,0 +1,38 @@
+/**
+  ******************************************************************************
+  * @file    build_info.h.in
+  * @brief   构建信息模板，由 CMake 的 configure_file 生成真实头文件
+  * @note    生成位置：<build>/firmware/generated/build_info.h
+  *          禁止手改生成物，改这里
+  ******************************************************************************
+  */
+#ifndef CONFIG_BUILD_INFO_H
+#define CONFIG_BUILD_INFO_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define BUILD_VERSION_STR   "@FW_VERSION@"
+#define BUILD_GIT_HASH      "@FW_GIT_HASH@"
+#define BUILD_BOARD         "@FW_BOARD@"
+#define BUILD_EPOCH_STR     "@FW_BUILD_EPOCH@"
+
+/**
+ * @brief 固件构建信息
+ */
+typedef struct
+{
+    const char *version;    /**< vMAJOR.MINOR.PATCH */
+    const char *git_hash;   /**< 短 hash，工作区脏时带 -dirty */
+    const char *board;      /**< 板型 */
+    const char *epoch;      /**< SOURCE_DATE_EPOCH，非编译时间 */
+} build_info_t;
+
+extern const build_info_t g_build_info;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CONFIG_BUILD_INFO_H */

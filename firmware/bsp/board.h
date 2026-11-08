@@ -25,6 +25,11 @@ void board_init(void);
 uint32_t board_cycles_now(void);
 
 /**
+ * @brief 当前系统主频（Hz）
+ */
+uint32_t board_cpu_hz(void);
+
+/**
  * @brief 周期数换算成微秒
  */
 uint32_t board_cycles_to_us(uint32_t cycles);

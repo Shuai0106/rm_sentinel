@@ -24,6 +24,11 @@ uint32_t board_cycles_now(void)
     return DWT->CYCCNT;
 }
 
+uint32_t board_cpu_hz(void)
+{
+    return (uint32_t)SystemCoreClock;
+}
+
 uint32_t board_cycles_to_us(uint32_t cycles)
 {
     const uint32_t mhz = SystemCoreClock / 1000000U;

@@ -8,11 +8,19 @@
 
 #include "board.h"
 #include "build_info.h"
-#include "usart.h"
+#include "fault.h"
+#include "log.h"
 
-#include <stdio.h>
+#undef  LOG_TAG
+#define LOG_TAG "app"
 
-/* 构建信息本体（内容来自 CMake 生成的 build_info.h） */
+/* 编译期为 1 时，启动后主动触发一次异常，用于验证 HardFault 现场是否正常。
+ * 验证完请改回 0。 */
+#ifndef APP_FAULT_SELFTEST
+#define APP_FAULT_SELFTEST      0
+#endif
+
+/** 构建信息本体（内容来自 CMake 生成的 build_info.h） */
 const build_info_t g_build_info =
 {
     .version  = BUILD_VERSION_STR,
@@ -23,27 +31,41 @@ const build_info_t g_build_info =
 
 void app_print_build_info(void)
 {
-    char line[96];
-    int  n;
-
-    n = snprintf(line, sizeof(line), "[INFO] boot: %s %s %s\r\n",
-                 g_build_info.version, g_build_info.git_hash, g_build_info.board);
-
-    if (n > 0)
-    {
-        /* 初始化阶段还没有 RTOS，直接用阻塞发送 */
-        (void)HAL_UART_Transmit(&huart1, (uint8_t *)line, (uint16_t)n, 100U);
-    }
+    (void)log_printf(LOG_LVL_INFO, "app", "boot: %s %s %s",
+                     g_build_info.version, g_build_info.git_hash, g_build_info.board);
 }
+
+#if (APP_FAULT_SELFTEST == 1)
+/**
+ * @brief 故意触发异常，用于验证故障现场输出
+ * @note  读未映射的外设区地址 -> BusFault -> 打印 PC 后停机
+ */
+static void app_fault_selftest(void)
+{
+    LOG_W("fault selftest: 即将触发 BusFault（这是预期行为）");
+    (void)*(volatile uint32_t *)0xE1000000UL;
+}
+#endif
 
 void app_init(void)
 {
     board_init();
+
+    /* 打开独立异常，越界/未对齐等问题能给出比 HardFault 更精确的现场 */
+    fault_init();
+    log_init();
+
     app_print_build_info();
+
+    LOG_I("cpu: %lu Hz", (unsigned long)board_cpu_hz());
+
+#if (APP_FAULT_SELFTEST == 1)
+    app_fault_selftest();
+#endif
 }
 
 void app_run(void)
 {
     /* 目前为空。
-     * 下一步会在这里启动 FreeRTOS 调度器，或在裸机阶段跑周期调度表。 */
+     * 下一步会在这里启动 FreeRTOS 调度器。 */
 }

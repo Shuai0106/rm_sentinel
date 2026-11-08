@@ -55,25 +55,81 @@ configure_file(
 )
 
 # -----------------------------------------------------------------------------
-#  源文件
-#  每加一个 .c 就在这里加一行（保持显式，不 glob）
-# -----------------------------------------------------------------------------
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    bsp/board.c
-
-    app/main_app.c
-)
-
-# -----------------------------------------------------------------------------
 #  头文件路径
+#  显式列出每个模块目录：源文件里统一写 #include "xxx.h"，不写相对路径
 # -----------------------------------------------------------------------------
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+set(FW_INCLUDE_DIRS
     ${CMAKE_CURRENT_BINARY_DIR}/generated
 
     ${CMAKE_CURRENT_SOURCE_DIR}/app
+    ${CMAKE_CURRENT_SOURCE_DIR}/app/diagnostics
+    ${CMAKE_CURRENT_SOURCE_DIR}/app/modes
+    ${CMAKE_CURRENT_SOURCE_DIR}/app/scheduler
+    ${CMAKE_CURRENT_SOURCE_DIR}/app/state_machine
+
     ${CMAKE_CURRENT_SOURCE_DIR}/bsp
     ${CMAKE_CURRENT_SOURCE_DIR}/config
+
     ${CMAKE_CURRENT_SOURCE_DIR}/drivers
+    ${CMAKE_CURRENT_SOURCE_DIR}/drivers/can
+    ${CMAKE_CURRENT_SOURCE_DIR}/drivers/uart
+
     ${CMAKE_CURRENT_SOURCE_DIR}/modules
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/control
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/filter
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/ins
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/chassis
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/gimbal
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/shoot
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/aim
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/log
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/power
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol/referee
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/terrain
 )
+
+# -----------------------------------------------------------------------------
+#  源文件
+#  每加一个 .c 就在这里加一行（保持显式，不 glob）
+#
+#  用 OBJECT 库而不是直接塞进可执行目标，是为了让 -Wextra -Werror
+#  只作用于自写代码：CubeMX / HAL 生成物不受影响，升级固件库时不会被历史警告卡住。
+# -----------------------------------------------------------------------------
+set(FW_SOURCES
+    bsp/board.c
+
+    drivers/uart/uart_drv.c
+
+    modules/log/log.c
+
+    app/main_app.c
+    app/diagnostics/fault.c
+)
+
+add_library(fw OBJECT ${FW_SOURCES})
+
+target_include_directories(fw PRIVATE ${FW_INCLUDE_DIRS})
+
+# HAL 的头文件路径与宏必须显式给到 OBJECT 库，否则找不到 stm32f4xx.h / SCB
+target_include_directories(fw PRIVATE
+    ${CMAKE_SOURCE_DIR}/Core/Inc
+    ${CMAKE_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Inc
+    ${CMAKE_SOURCE_DIR}/Drivers/CMSIS/Device/ST/STM32F4xx/Include
+    ${CMAKE_SOURCE_DIR}/Drivers/CMSIS/Include
+)
+
+target_compile_definitions(fw PRIVATE
+    USE_HAL_DRIVER
+    STM32F407xx
+)
+
+target_compile_options(fw PRIVATE -Wextra -Werror)
+
+# 把编译好的对象塞进主固件目标
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE $<TARGET_OBJECTS:fw>)
+
+# CubeMX 生成物（Core/Src/*.c）也要能 include 我们的头文件，
+# 例如 stm32f4xx_it.c 里的 #include "fault.h"
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${FW_INCLUDE_DIRS})

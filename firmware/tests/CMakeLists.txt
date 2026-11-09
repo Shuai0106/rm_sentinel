@@ -30,6 +30,7 @@ set(FW_LIB_SOURCES
     ../modules/common/crc.c
     ../modules/protocol/referee/frame.c
     ../modules/protocol/referee/decode.c
+    ../modules/protocol/referee/state.c
     ../app/state_machine/sm_core.c
     ../app/state_machine/sm_sentry.c
 )
@@ -57,3 +58,4 @@ fw_add_test(test_crc test_crc.c)
 fw_add_test(test_frame test_frame.c)
 fw_add_test(test_decode test_decode.c)
 fw_add_test(test_sm test_sm.c)
+fw_add_test(test_state test_state.c)

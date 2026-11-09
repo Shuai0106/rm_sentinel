@@ -109,6 +109,7 @@ set(FW_SOURCES
     modules/log/log.c
 
     modules/protocol/referee/decode.c
+    modules/protocol/referee/state.c
 
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c

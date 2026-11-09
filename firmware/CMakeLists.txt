@@ -116,6 +116,9 @@ set(FW_SOURCES
     modules/control/pid.c
     modules/power/power_model.c
 
+    modules/gimbal/dual_yaw.c
+    modules/gimbal/ballistics.c
+
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c
 

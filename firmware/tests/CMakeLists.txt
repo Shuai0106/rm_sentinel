@@ -29,6 +29,7 @@ add_compile_options(-Wall -Wextra -Werror)
 set(FW_LIB_SOURCES
     ../modules/common/crc.c
     ../modules/protocol/referee/frame.c
+    ../modules/protocol/referee/decode.c
 )
 
 add_library(fw_under_test STATIC ${FW_LIB_SOURCES})
@@ -51,3 +52,4 @@ endfunction()
 
 fw_add_test(test_crc test_crc.c)
 fw_add_test(test_frame test_frame.c)
+fw_add_test(test_decode test_decode.c)

@@ -108,6 +108,8 @@ set(FW_SOURCES
 
     modules/log/log.c
 
+    modules/protocol/referee/decode.c
+
     app/main_app.c
     app/diagnostics/fault.c
 )

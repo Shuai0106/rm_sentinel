@@ -110,6 +110,9 @@ set(FW_SOURCES
 
     modules/protocol/referee/decode.c
 
+    app/state_machine/sm_core.c
+    app/state_machine/sm_sentry.c
+
     app/main_app.c
     app/diagnostics/fault.c
 )

@@ -30,12 +30,15 @@ set(FW_LIB_SOURCES
     ../modules/common/crc.c
     ../modules/protocol/referee/frame.c
     ../modules/protocol/referee/decode.c
+    ../app/state_machine/sm_core.c
+    ../app/state_machine/sm_sentry.c
 )
 
 add_library(fw_under_test STATIC ${FW_LIB_SOURCES})
 target_include_directories(fw_under_test PUBLIC
     ../modules/common
     ../modules/protocol/referee
+    ../app/state_machine
 )
 
 # -----------------------------------------------------------------------------
@@ -53,3 +56,4 @@ endfunction()
 fw_add_test(test_crc test_crc.c)
 fw_add_test(test_frame test_frame.c)
 fw_add_test(test_decode test_decode.c)
+fw_add_test(test_sm test_sm.c)

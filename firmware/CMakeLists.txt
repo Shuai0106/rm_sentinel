@@ -111,6 +111,11 @@ set(FW_SOURCES
     modules/protocol/referee/decode.c
     modules/protocol/referee/state.c
 
+    modules/filter/ramp.c
+    modules/filter/lpf.c
+    modules/control/pid.c
+    modules/power/power_model.c
+
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c
 

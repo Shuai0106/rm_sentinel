@@ -31,6 +31,10 @@ set(FW_LIB_SOURCES
     ../modules/protocol/referee/frame.c
     ../modules/protocol/referee/decode.c
     ../modules/protocol/referee/state.c
+    ../modules/filter/ramp.c
+    ../modules/filter/lpf.c
+    ../modules/control/pid.c
+    ../modules/power/power_model.c
     ../app/state_machine/sm_core.c
     ../app/state_machine/sm_sentry.c
 )
@@ -39,6 +43,9 @@ add_library(fw_under_test STATIC ${FW_LIB_SOURCES})
 target_include_directories(fw_under_test PUBLIC
     ../modules/common
     ../modules/protocol/referee
+    ../modules/filter
+    ../modules/control
+    ../modules/power
     ../app/state_machine
 )
 
@@ -59,3 +66,5 @@ fw_add_test(test_frame test_frame.c)
 fw_add_test(test_decode test_decode.c)
 fw_add_test(test_sm test_sm.c)
 fw_add_test(test_state test_state.c)
+fw_add_test(test_control test_control.c)
+fw_add_test(test_power test_power.c)

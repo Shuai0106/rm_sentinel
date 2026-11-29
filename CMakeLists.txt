@@ -7,17 +7,6 @@ cmake_minimum_required(VERSION 3.22)
 # User is free to modify the file as much as necessary
 #
 
-# -----------------------------------------------------------------------------
-#  强制使用交叉编译工具链
-#  不写这段，CLion 会用它自带的 MinGW gcc 去编 ARM 代码，报 "cannot execute 'as'"
-#  必须在 project() 之前设置
-# -----------------------------------------------------------------------------
-if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-    set(CMAKE_TOOLCHAIN_FILE
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/gcc-arm-none-eabi.cmake"
-        CACHE FILEPATH "STM32 交叉编译工具链文件")
-endif()
-
 # Setup compiler settings
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

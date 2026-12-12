@@ -84,6 +84,7 @@ set(FW_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/shoot
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/aim
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/log
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/motor
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/power
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol/referee
@@ -118,6 +119,9 @@ set(FW_SOURCES
 
     modules/gimbal/dual_yaw.c
     modules/gimbal/ballistics.c
+
+    modules/motor/motor.c
+    modules/motor/motor_mgr.c
 
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c

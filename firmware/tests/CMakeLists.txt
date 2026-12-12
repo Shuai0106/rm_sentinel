@@ -37,6 +37,8 @@ set(FW_LIB_SOURCES
     ../modules/power/power_model.c
     ../modules/gimbal/dual_yaw.c
     ../modules/gimbal/ballistics.c
+    ../modules/motor/motor.c
+    ../modules/motor/motor_mgr.c
     ../app/state_machine/sm_core.c
     ../app/state_machine/sm_sentry.c
 )
@@ -49,6 +51,8 @@ target_include_directories(fw_under_test PUBLIC
     ../modules/control
     ../modules/power
     ../modules/gimbal
+    ../modules/motor
+    ../config
     ../app/state_machine
 )
 
@@ -72,3 +76,4 @@ fw_add_test(test_state test_state.c)
 fw_add_test(test_control test_control.c)
 fw_add_test(test_power test_power.c)
 fw_add_test(test_gimbal test_gimbal.c)
+fw_add_test(test_motor test_motor.c)

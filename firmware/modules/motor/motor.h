@@ -90,6 +90,7 @@ typedef struct
 
     bool     primed;        /**< 是否至少收到过一帧 */
     bool     online;        /**< 链路是否正常（由 motor_update 维护） */
+    bool     angle_init;    /**< 多圈累积是否已初始化（首次反馈时置位） */
 } motor_state_t;
 
 /**
@@ -131,6 +132,7 @@ struct motor
     uint32_t           timeout_ms;  /**< 多久没反馈算掉线 */
     const motor_ops_t *ops;
 
+    float              cmd;         /**< 最近一次下发的目标（已限幅），供驱动打包时读取 */
     motor_state_t      state;
 };
 

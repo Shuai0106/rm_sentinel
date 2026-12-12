@@ -1,0 +1,449 @@
+/**
+  ******************************************************************************
+  * @file    motor_dji.c
+  * @brief   大疆 M3508(C620) / GM6020 驱动实现
+  ******************************************************************************
+  */
+#include "motor_dji.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+/* ==========================================================================
+ *  量程常数
+ *  ★ = 已按官方手册核对
+ *  未标 = 按业界通行值，上板前用实操确认
+ * ========================================================================== */
+
+/** 编码器一圈的分辨率（两种电机都是 13 位） ★ */
+#define DJI_ENC_RANGE       8192
+#define DJI_ENC_HALF        4096
+#define DJI_2PI             6.28318530718f
+
+/** M3508 减速比 3591/187 ≈ 19.2032 ★（P36 行星减速） */
+#define DJI_M3508_GEAR      19.2032085561f
+
+/** M3508 电流量程：±16384 <-> ±20A ★ */
+#define DJI_M3508_CUR_RAW   16384.0f
+#define DJI_M3508_CUR_A     20.0f
+
+/** GM6020 电压量程：±30000 <-> ±24V（未标 ★，按通行值） */
+#define DJI_GM6020_VOL_RAW  30000.0f
+#define DJI_GM6020_VOL_V    24.0f
+
+/** GM6020 反馈电流量程：±30000 <-> ±3A（未标 ★，按通行值） */
+#define DJI_GM6020_CUR_RAW  30000.0f
+#define DJI_GM6020_CUR_A    3.0f
+
+/** M3508 反馈电流量程与指令一致 ★ */
+#define DJI_M3508_CUR_FB_RAW 16384.0f
+
+/* ==========================================================================
+ *  内部表
+ * ========================================================================== */
+
+static motor_t     *s_motors[MOTOR_DJI_MAX];
+static uint16_t     s_count = 0U;
+static can_tx_fn_t  s_tx    = NULL;
+
+/* ==========================================================================
+ *  工具
+ * ========================================================================== */
+
+static int32_t round_i32(float v)
+{
+    return (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
+}
+
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
+{
+    if (v < lo)
+    {
+        return lo;
+    }
+    if (v > hi)
+    {
+        return hi;
+    }
+    return v;
+}
+
+static uint16_t rd_u16_le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/**
+ * @brief 由反馈 ID 推出电机在控制帧里的序号（1 起）
+ * @return 0 表示 ID 越界
+ */
+static uint8_t dji_index_of(const motor_t *m)
+{
+    int32_t id;
+
+    if (m->kind == MOTOR_KIND_M3508)
+    {
+        /* 反馈 0x201~0x208 -> 1~8 */
+        id = (int32_t)m->fb_id - 0x200;
+        if ((id < 1) || (id > 8))
+        {
+            return 0U;
+        }
+    }
+    else if (m->kind == MOTOR_KIND_GM6020)
+    {
+        /* 反馈 0x205~0x20B -> 1~7 */
+        id = (int32_t)m->fb_id - 0x204;
+        if ((id < 1) || (id > 7))
+        {
+            return 0U;
+        }
+    }
+    else
+    {
+        return 0U;
+    }
+
+    return (uint8_t)id;
+}
+
+/**
+ * @brief 控制帧里该电机占的槽位（0~3）
+ */
+static uint8_t dji_slot_of(const motor_t *m)
+{
+    uint8_t id = dji_index_of(m);
+
+    if (id == 0U)
+    {
+        return 0xFFU;
+    }
+
+    return (id <= 4U) ? (uint8_t)(id - 1U) : (uint8_t)(id - 5U);
+}
+
+/**
+ * @brief 该 ID 应当对应的控制帧 ID
+ */
+static uint16_t dji_expected_ctrl_id(const motor_t *m)
+{
+    uint8_t id = dji_index_of(m);
+
+    if (id == 0U)
+    {
+        return 0xFFFFU;
+    }
+
+    if (m->kind == MOTOR_KIND_M3508)
+    {
+        /* 1~4 -> 0x200 电流；5~8 -> 0x1FF 电流 */
+        return (id <= 4U) ? 0x200U : 0x1FFU;
+    }
+
+    /* GM6020：1~4 -> 0x1FF 电压；5~7 -> 0x2FF 电压 */
+    return (id <= 4U) ? 0x1FFU : 0x2FFU;
+}
+
+/* ==========================================================================
+ *  编码：目标 -> 原始指令
+ * ========================================================================== */
+
+static int32_t dji_encode(const motor_t *m)
+{
+    float v;
+
+    /* 未配置模式时一律发 0：
+     * 否则电机一直沿用上一次的目标，模式切到 OFF 反而停不下来。 */
+    if (m->mode == MOTOR_MODE_OFF)
+    {
+        return 0;
+    }
+
+    v = m->cmd;
+
+    if (!isfinite(v))
+    {
+        return 0;
+    }
+
+    if (m->kind == MOTOR_KIND_M3508)
+    {
+        if (m->mode != MOTOR_MODE_CURRENT)
+        {
+            return 0;
+        }
+        if (v > DJI_M3508_CUR_A)
+        {
+            v = DJI_M3508_CUR_A;
+        }
+        if (v < -DJI_M3508_CUR_A)
+        {
+            v = -DJI_M3508_CUR_A;
+        }
+        return clamp_i32(round_i32(v / DJI_M3508_CUR_A * DJI_M3508_CUR_RAW),
+                         -16384, 16384);
+    }
+
+    /* GM6020 */
+    if (m->mode != MOTOR_MODE_VOLTAGE)
+    {
+        return 0;
+    }
+    if (v > DJI_GM6020_VOL_V)
+    {
+        v = DJI_GM6020_VOL_V;
+    }
+    if (v < -DJI_GM6020_VOL_V)
+    {
+        v = -DJI_GM6020_VOL_V;
+    }
+    return clamp_i32(round_i32(v / DJI_GM6020_VOL_V * DJI_GM6020_VOL_RAW),
+                     -30000, 30000);
+}
+
+/* ==========================================================================
+ *  解析
+ * ========================================================================== */
+
+static void dji_update_angle(motor_t *m, uint16_t raw)
+{
+    int32_t delta;
+    float   rotor_rad;
+
+    if (!m->state.angle_init)
+    {
+        m->state.raw_pos    = (int32_t)raw;
+        m->state.pos_rad    = 0.0f;
+        m->state.angle_init = true;
+        return;
+    }
+
+    delta = (int32_t)raw - m->state.raw_pos;
+    if (delta > DJI_ENC_HALF)
+    {
+        delta -= DJI_ENC_RANGE;
+    }
+    else if (delta < -DJI_ENC_HALF)
+    {
+        delta += DJI_ENC_RANGE;
+    }
+
+    rotor_rad = (float)delta * (DJI_2PI / (float)DJI_ENC_RANGE);
+
+    /* 先按减速比折算到输出轴，再应用方向 */
+    m->state.pos_rad += (m->dir * rotor_rad / m->gear_ratio);
+    m->state.raw_pos  = (int32_t)raw;
+}
+
+static void dji_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32_t now_ms)
+{
+    uint16_t raw;
+    int16_t  rpm;
+    int16_t  cur;
+    float    vel_rotor;
+    float    cur_a;
+
+    (void)now_ms;
+
+    if (len < 8U)
+    {
+        m->state.rx_err++;
+        return;
+    }
+
+    raw = rd_u16_le(&data[0]);
+    rpm = (int16_t)rd_u16_le(&data[2]);
+    cur = (int16_t)rd_u16_le(&data[4]);
+
+    if (raw > (DJI_ENC_RANGE - 1))
+    {
+        /* 角度越界说明帧内容不可信，别拿它去累积 */
+        m->state.rx_err++;
+        return;
+    }
+
+    dji_update_angle(m, raw);
+
+    /* 转速：转子 rpm -> 输出轴 rad/s */
+    vel_rotor = (float)rpm * (DJI_2PI / 60.0f);
+    m->state.vel_rad_s = m->dir * vel_rotor / m->gear_ratio;
+
+    /* 电流：按型号换算。不乘 dir —— 电流是电机自身的物理量，
+     * 方向翻转只影响轴的正方向，不改变电流的物理含义。 */
+    if (m->kind == MOTOR_KIND_M3508)
+    {
+        cur_a = (float)cur / DJI_M3508_CUR_FB_RAW * DJI_M3508_CUR_A;
+    }
+    else
+    {
+        cur_a = (float)cur / DJI_GM6020_CUR_RAW * DJI_GM6020_CUR_A;
+    }
+    m->state.current_a = cur_a;
+
+    /* 扭矩需要 Kt 标定，DJI 反馈只给电流，本驱动不猜 */
+    m->state.torque_nm = 0.0f;
+
+    m->state.temp_c = (float)data[6];
+}
+
+static bool dji_set_output(motor_t *m, float target)
+{
+    /* 只记录，不立即发：同一帧要装 4 个电机，统一由 motor_dji_flush() 发出 */
+    m->cmd = target;
+    return true;
+}
+
+static const motor_ops_t DJI_OPS =
+{
+    .init        = NULL,
+    .set_output  = dji_set_output,
+    .enable      = NULL,
+    .on_feedback = dji_on_feedback,
+};
+
+/* ==========================================================================
+ *  对外接口
+ * ========================================================================== */
+
+void motor_dji_set_tx(can_tx_fn_t fn)
+{
+    s_tx = fn;
+}
+
+void motor_dji_reset(void)
+{
+    uint16_t i;
+
+    for (i = 0U; i < MOTOR_DJI_MAX; i++)
+    {
+        s_motors[i] = NULL;
+    }
+    s_count = 0U;
+}
+
+uint16_t motor_dji_count(void)
+{
+    return s_count;
+}
+
+bool motor_dji_attach(motor_t *m)
+{
+    uint16_t i;
+    uint16_t expected;
+
+    if (m == NULL)
+    {
+        return false;
+    }
+
+    if ((m->kind != MOTOR_KIND_M3508) && (m->kind != MOTOR_KIND_GM6020))
+    {
+        return false;
+    }
+
+    if (s_count >= MOTOR_DJI_MAX)
+    {
+        return false;
+    }
+
+    expected = dji_expected_ctrl_id(m);
+    if (expected == 0xFFFFU)
+    {
+        return false;       /* ID 越界 */
+    }
+    if (m->ctrl_id != expected)
+    {
+        /* 典型错误：GM6020 配了自己的 ID 却抄了 M3508 的控制帧。
+         * 不拦下来就会把电压值当电流发出去。 */
+        return false;
+    }
+
+    /* 同一 (总线, 控制帧, 槽位) 不能重复 */
+    for (i = 0U; i < s_count; i++)
+    {
+        if ((s_motors[i] != NULL) &&
+            (s_motors[i]->can_bus == m->can_bus) &&
+            (s_motors[i]->ctrl_id == m->ctrl_id) &&
+            (dji_slot_of(s_motors[i]) == dji_slot_of(m)))
+        {
+            return false;
+        }
+    }
+
+    m->ops = &DJI_OPS;
+
+    s_motors[s_count] = m;
+    s_count++;
+
+    return true;
+}
+
+uint8_t motor_dji_flush(void)
+{
+    uint8_t  handled[MOTOR_DJI_MAX];
+    uint16_t i;
+    uint16_t j;
+    uint8_t  sent = 0U;
+
+    if (s_tx == NULL)
+    {
+        return 0U;
+    }
+
+    (void)memset(handled, 0, sizeof(handled));
+
+    for (i = 0U; i < s_count; i++)
+    {
+        uint8_t  buf[8];
+        uint8_t  bus;
+        uint16_t ctrl;
+        motor_t *head;
+
+        if (handled[i] != 0U)
+        {
+            continue;
+        }
+
+        head = s_motors[i];
+        bus  = head->can_bus;
+        ctrl = head->ctrl_id;
+
+        (void)memset(buf, 0, sizeof(buf));
+
+        for (j = i; j < s_count; j++)
+        {
+            motor_t *m = s_motors[j];
+            uint8_t  slot;
+            int32_t  raw;
+
+            if ((handled[j] != 0U) ||
+                (m->can_bus != bus) ||
+                (m->ctrl_id != ctrl))
+            {
+                continue;
+            }
+
+            slot = dji_slot_of(m);
+            if (slot > 3U)
+            {
+                handled[j] = 1U;
+                continue;
+            }
+
+            raw = dji_encode(m);
+
+            buf[slot * 2U]      = (uint8_t)(raw & 0xFF);
+            buf[(slot * 2U) + 1U] = (uint8_t)((raw >> 8) & 0xFF);
+
+            handled[j] = 1U;
+        }
+
+        if (s_tx(bus, ctrl, buf, 8U))
+        {
+            sent++;
+        }
+    }
+
+    return sent;
+}

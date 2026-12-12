@@ -75,6 +75,7 @@ void motor_init_defaults(motor_t *m, const char *name, motor_kind_t kind,
     m->limit_max   = 1.0f;
     m->timeout_ms  = MOTOR_DEFAULT_TIMEOUT_MS;
     m->ops         = NULL;
+    m->cmd         = 0.0f;
 
     motor_reset_state(m);
 }
@@ -97,6 +98,7 @@ void motor_reset_state(motor_t *m)
     m->state.rx_err     = 0U;
     m->state.primed     = false;
     m->state.online     = false;
+    m->state.angle_init = false;
 }
 
 bool motor_set(motor_t *m, float target)

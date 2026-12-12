@@ -1,0 +1,412 @@
+/**
+  ******************************************************************************
+  * @file    test_dji.c
+  * @brief   大疆 M3508 / GM6020 驱动测试
+  *
+  * @note    用注入的假发送函数抓帧，逐字节核对打包结果，
+  *          这样在 PC 上就能确认「上板前帧拼得对不对」。
+  ******************************************************************************
+  */
+#include "motor_dji.h"
+#include "can_id_map.h"
+#include "test_common.h"
+
+#include <math.h>
+
+#define GEAR_M3508   19.2032085561f
+#define TWO_PI_F     6.28318530718f
+
+/* ------------------------------------------------------------ 抓帧 */
+
+typedef struct
+{
+    uint8_t  bus;
+    uint16_t id;
+    uint8_t  data[8];
+    uint8_t  len;
+} frame_t;
+
+#define MAX_FRAMES 8
+
+static frame_t s_frames[MAX_FRAMES];
+static int     s_frame_n = 0;
+
+static bool fake_tx(uint8_t bus, uint16_t std_id, const uint8_t *data, uint8_t len)
+{
+    if (s_frame_n < MAX_FRAMES)
+    {
+        s_frames[s_frame_n].bus  = bus;
+        s_frames[s_frame_n].id   = std_id;
+        s_frames[s_frame_n].len  = len;
+        for (uint8_t i = 0U; (i < len) && (i < 8U); i++)
+        {
+            s_frames[s_frame_n].data[i] = data[i];
+        }
+        s_frame_n++;
+    }
+    return true;
+}
+
+static void frames_clear(void)
+{
+    s_frame_n = 0;
+}
+
+static const frame_t *find_frame(uint16_t id)
+{
+    int i;
+    for (i = 0; i < s_frame_n; i++)
+    {
+        if (s_frames[i].id == id)
+        {
+            return &s_frames[i];
+        }
+    }
+    return NULL;
+}
+
+static int16_t frame_s16(const frame_t *f, uint8_t slot)
+{
+    uint16_t v = (uint16_t)((uint16_t)f->data[slot * 2U] |
+                            ((uint16_t)f->data[(slot * 2U) + 1U] << 8));
+    return (int16_t)v;
+}
+
+/* ------------------------------------------------------------ 构造 */
+
+static void make_m3508(motor_t *m, uint16_t fb_id, uint16_t ctrl_id, float dir)
+{
+    motor_init_defaults(m, "m3508", MOTOR_KIND_M3508, CAN_BUS_MOTOR,
+                        ctrl_id, fb_id, GEAR_M3508, dir);
+    m->mode      = MOTOR_MODE_CURRENT;
+    m->limit_min = -20.0f;
+    m->limit_max =  20.0f;
+}
+
+static void make_gm6020(motor_t *m, uint16_t fb_id, float dir)
+{
+    motor_init_defaults(m, "gm6020", MOTOR_KIND_GM6020, CAN_BUS_MOTOR,
+                        CANID_DJI_VOLTAGE_1_4, fb_id, 1.0f, dir);
+    m->mode      = MOTOR_MODE_VOLTAGE;
+    m->limit_min = -24.0f;
+    m->limit_max =  24.0f;
+}
+
+/* ------------------------------------------------------------ 测试 */
+
+static void test_attach_ok(void)
+{
+    motor_t a;
+    motor_t b;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m3508(&a, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    make_gm6020(&b, CANID_GM6020_YAW_SMALL_FB, 1.0f);
+
+    CHECK(motor_dji_attach(&a));
+    CHECK(motor_dji_attach(&b));
+    CHECK(motor_dji_count() == 2U);
+    CHECK(a.ops != NULL);
+    CHECK(b.ops != NULL);
+}
+
+static void test_attach_rejects_wrong_ctrl_id(void)
+{
+    motor_t g;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    /* GM6020 抄了 M3508 的电流帧：必须拒绝，
+     * 否则会把电压值当电流发出去 */
+    motor_init_defaults(&g, "gm", MOTOR_KIND_GM6020, CAN_BUS_MOTOR,
+                        CANID_DJI_CURRENT_1_4, CANID_GM6020_YAW_SMALL_FB, 1.0f, 1.0f);
+    g.mode = MOTOR_MODE_VOLTAGE;
+    CHECK(!motor_dji_attach(&g));
+    CHECK(motor_dji_count() == 0U);
+}
+
+static void test_attach_rejects_bad_id(void)
+{
+    motor_t a;
+    motor_t b;
+    motor_t c;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    /* M3508 反馈 ID 超范围（0x209 -> id 9） */
+    make_m3508(&a, 0x209U, CANID_DJI_CURRENT_5_8, 1.0f);
+    CHECK(!motor_dji_attach(&a));
+
+    /* 反馈 ID 低于 0x201 */
+    make_m3508(&b, 0x200U, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(!motor_dji_attach(&b));
+
+    /* 型号不支持 */
+    motor_init_defaults(&c, "dm", MOTOR_KIND_DM4310, CAN_BUS_MOTOR, 0x001U, 0x011U, 1.0f, 1.0f);
+    CHECK(!motor_dji_attach(&c));
+}
+
+static void test_attach_rejects_duplicate_slot(void)
+{
+    motor_t a;
+    motor_t dup;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m3508(&a, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(motor_dji_attach(&a));
+
+    /* 同一个槽位再挂一个：必须失败 */
+    make_m3508(&dup, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(!motor_dji_attach(&dup));
+}
+
+static void test_encode_m3508_current(void)
+{
+    motor_t a;
+    motor_t b;
+    const frame_t *f;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+    frames_clear();
+
+    make_m3508(&a, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);   /* 槽位 0 */
+    make_m3508(&b, CANID_M3508_FRIC_R_FB, CANID_DJI_CURRENT_1_4, 1.0f);   /* 槽位 1 */
+    CHECK(motor_dji_attach(&a));
+    CHECK(motor_dji_attach(&b));
+
+    CHECK(motor_set(&a, 5.0f));    /* 5A  -> 4096 */
+    CHECK(motor_set(&b, -20.0f));  /* -20A -> -16384 */
+
+    CHECK(motor_dji_flush() == 1U);   /* 同一个 0x200 帧 */
+    CHECK(s_frame_n == 1);
+
+    f = find_frame(CANID_DJI_CURRENT_1_4);
+    CHECK(f != NULL);
+    CHECK(f->len == 8U);
+    CHECK(frame_s16(f, 0) == 4096);
+    CHECK(frame_s16(f, 1) == -16384);
+    CHECK(frame_s16(f, 2) == 0);      /* 空槽位补 0 */
+    CHECK(frame_s16(f, 3) == 0);
+}
+
+static void test_encode_gm6020_voltage(void)
+{
+    motor_t g;
+    const frame_t *f;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+    frames_clear();
+
+    make_gm6020(&g, CANID_GM6020_YAW_SMALL_FB, 1.0f);
+    CHECK(motor_dji_attach(&g));
+
+    CHECK(motor_set(&g, 12.0f));   /* 12V -> 15000 */
+    CHECK(motor_dji_flush() == 1U);
+
+    f = find_frame(CANID_DJI_VOLTAGE_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == 15000);
+}
+
+static void test_flush_two_groups(void)
+{
+    motor_t m1;
+    motor_t g1;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+    frames_clear();
+
+    make_m3508(&m1, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    make_gm6020(&g1, CANID_GM6020_YAW_SMALL_FB, 1.0f);
+    CHECK(motor_dji_attach(&m1));
+    CHECK(motor_dji_attach(&g1));
+
+    CHECK(motor_set(&m1, 3.0f));
+    CHECK(motor_set(&g1, 6.0f));
+
+    CHECK(motor_dji_flush() == 2U);   /* 0x200 与 0x1FF 各一帧 */
+    CHECK(s_frame_n == 2);
+    CHECK(find_frame(CANID_DJI_CURRENT_1_4) != NULL);
+    CHECK(find_frame(CANID_DJI_VOLTAGE_1_4) != NULL);
+}
+
+static void test_mode_off_sends_zero(void)
+{
+    motor_t g;
+    const frame_t *f;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+    frames_clear();
+
+    make_gm6020(&g, CANID_GM6020_YAW_SMALL_FB, 1.0f);
+    CHECK(motor_dji_attach(&g));
+
+    CHECK(motor_set(&g, 12.0f));
+
+    /* 切到 OFF 后必须发 0，不能沿用上一次的目标 */
+    g.mode = MOTOR_MODE_OFF;
+    CHECK(motor_dji_flush() == 1U);
+
+    f = find_frame(CANID_DJI_VOLTAGE_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == 0);
+}
+
+static void test_feedback_basic(void)
+{
+    motor_t m;
+    uint8_t data[8];
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(motor_dji_attach(&m));
+
+    /* 首帧：只记录初值，角度归零 */
+    data[0] = 0x00; data[1] = 0x10;   /* raw = 4096 -> 180° */
+    data[2] = 0x64; data[3] = 0x00;   /* rpm = 100 */
+    data[4] = 0x00; data[5] = 0x40;   /* cur = 16384 -> 20A */
+    data[6] = 40;   data[7] = 0;
+
+    m.ops->on_feedback(&m, data, 8U, 100U);
+
+    CHECK(m.state.angle_init);
+    CHECK(fabsf(m.state.pos_rad) < 1e-6f);
+    CHECK(m.state.raw_pos == 4096);
+    CHECK(fabsf(m.state.current_a - 20.0f) < 1e-3f);
+    CHECK(fabsf(m.state.temp_c - 40.0f) < 1e-3f);
+
+    /* 转速：100 rpm 转子 -> 输出轴 rad/s */
+    {
+        float expect = 100.0f * TWO_PI_F / 60.0f / GEAR_M3508;
+        CHECK(fabsf(m.state.vel_rad_s - expect) < 1e-4f);
+    }
+
+    /* 第二帧：raw 4096 -> 4100，正转 4 个计数 */
+    data[0] = 0x04; data[1] = 0x10;
+    m.ops->on_feedback(&m, data, 8U, 110U);
+
+    {
+        float expect = 4.0f * TWO_PI_F / 8192.0f / GEAR_M3508;
+        CHECK(fabsf(m.state.pos_rad - expect) < 1e-6f);
+    }
+}
+
+static void test_feedback_wraparound(void)
+{
+    motor_t m;
+    uint8_t data[8];
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(motor_dji_attach(&m));
+
+    data[2] = 0; data[3] = 0; data[4] = 0; data[5] = 0; data[6] = 25; data[7] = 0;
+
+    /* 起始 raw = 8188 */
+    data[0] = (uint8_t)(8188 & 0xFF); data[1] = (uint8_t)(8188 >> 8);
+    m.ops->on_feedback(&m, data, 8U, 0U);
+
+    /* 跨过零点到 raw = 3，等价于前进 7 个计数，而不是倒退 8185 */
+    data[0] = 3; data[1] = 0;
+    m.ops->on_feedback(&m, data, 8U, 10U);
+
+    {
+        float expect = 7.0f * TWO_PI_F / 8192.0f / GEAR_M3508;
+        CHECK(fabsf(m.state.pos_rad - expect) < 1e-6f);
+    }
+}
+
+static void test_feedback_dir_flip(void)
+{
+    motor_t m;
+    uint8_t data[8];
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    /* dir = -1：正转应表现为角度减小、速度变负 */
+    make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, -1.0f);
+    CHECK(motor_dji_attach(&m));
+
+    data[0] = 0; data[1] = 0x10;   /* 4096 */
+    data[2] = 0x64; data[3] = 0;   /* rpm 100 */
+    data[4] = 0; data[5] = 0; data[6] = 30; data[7] = 0;
+    m.ops->on_feedback(&m, data, 8U, 0U);
+
+    data[0] = 0x04; data[1] = 0x10;
+    m.ops->on_feedback(&m, data, 8U, 10U);
+
+    {
+        float expect = 4.0f * TWO_PI_F / 8192.0f / GEAR_M3508;
+        CHECK(m.state.pos_rad < 0.0f);
+        CHECK(fabsf(m.state.pos_rad + expect) < 1e-6f);
+        CHECK(m.state.vel_rad_s < 0.0f);
+    }
+}
+
+static void test_feedback_bad_frame(void)
+{
+    motor_t m;
+    uint8_t data[8] = { 0 };
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(motor_dji_attach(&m));
+
+    /* 长度不足 */
+    m.ops->on_feedback(&m, data, 6U, 0U);
+    CHECK(m.state.rx_err == 1U);
+
+    /* 角度越界（8192 不在 0~8191） */
+    data[0] = 0x00; data[1] = 0x20;
+    m.ops->on_feedback(&m, data, 8U, 0U);
+    CHECK(m.state.rx_err == 2U);
+    CHECK(!m.state.angle_init);      /* 不可信的数据不参与累积 */
+}
+
+static void test_flush_without_tx(void)
+{
+    motor_t a;
+
+    motor_dji_reset();
+    motor_dji_set_tx(NULL);
+
+    make_m3508(&a, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(motor_dji_attach(&a));
+    CHECK(motor_dji_flush() == 0U);
+}
+
+int main(void)
+{
+    printf("run: dji\n");
+    test_attach_ok();
+    test_attach_rejects_wrong_ctrl_id();
+    test_attach_rejects_bad_id();
+    test_attach_rejects_duplicate_slot();
+    test_encode_m3508_current();
+    test_encode_gm6020_voltage();
+    test_flush_two_groups();
+    test_mode_off_sends_zero();
+    test_feedback_basic();
+    test_feedback_wraparound();
+    test_feedback_dir_flip();
+    test_feedback_bad_frame();
+    test_flush_without_tx();
+    TEST_SUITE_REPORT("dji");
+}

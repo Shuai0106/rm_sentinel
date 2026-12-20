@@ -124,6 +124,7 @@ set(FW_SOURCES
     modules/motor/motor_mgr.c
     modules/motor/motor_dji.c
     modules/motor/motor_dm.c
+    modules/motor/motor_drrobot.c
 
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c

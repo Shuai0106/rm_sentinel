@@ -98,6 +98,8 @@ extern "C" {
 #define CANID_DR_PITCH              20U
 /** 帧 ID 基址：实际发送时还要或上 CMD_ID */
 #define CANID_DR_PITCH_BASE         ((uint16_t)((uint16_t)CANID_DR_PITCH << 5))
+/** 参数读取响应帧 ID（CMD_ID = 0x1E） */
+#define CANID_DR_PITCH_FB           ((uint16_t)(CANID_DR_PITCH_BASE | 0x1EU))
 
 /* ==========================================================================
  *  跨电机校验（编译期）

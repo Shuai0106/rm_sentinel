@@ -1,0 +1,488 @@
+/**
+  ******************************************************************************
+  * @file    motor_drrobot.c
+  * @brief   大然 DrEmpower PD-01-45D 驱动（CAN）
+  ******************************************************************************
+  */
+#include "motor_drrobot.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+#define DR_CMD_SYSTEM               0x08U
+#define DR_CMD_SET_ANGLE_MODE0      0x19U
+#define DR_CMD_READ_PROPERTY        0x1EU
+
+#define DR_ORDER_ESTOP              0x06U
+#define DR_TYPE_FLOAT               0U
+
+#define DR_POLL_INTERVAL_MS         2U
+#define DR_POLL_TIMEOUT_MS          50U
+#define DR_POLL_COUNT               5U
+
+#define DR_TWO_PI                   6.28318530718f
+#define DR_DEG_TO_RAD               0.01745329252f
+#define DR_RAD_TO_DEG               57.2957795131f
+
+typedef struct
+{
+    motor_t *m;
+    bool     pending;
+    bool     has_cmd;        /**< 是否已下发过目标位置；没下发过就不能发 0° */
+    uint16_t pending_addr;
+    uint16_t next_index;
+    uint32_t last_req_ms;
+    float    temp_motor;
+    float    temp_board;
+} dr_entry_t;
+
+static dr_entry_t  s_entries[MOTOR_DRROBOT_MAX];
+static uint16_t    s_count = 0U;
+static can_tx_fn_t s_tx    = NULL;
+
+static const uint16_t k_poll_addrs[DR_POLL_COUNT] =
+{
+    DR_ADDR_ANGLE,
+    DR_ADDR_SPEED,
+    DR_ADDR_TORQUE,
+    DR_ADDR_MOTOR_TEMP,
+    DR_ADDR_BOARD_TEMP
+};
+
+/* ==========================================================================
+ *  工具
+ * ========================================================================== */
+
+static dr_entry_t *dr_find_entry(motor_t *m)
+{
+    uint16_t i;
+
+    for (i = 0U; i < s_count; i++)
+    {
+        if (s_entries[i].m == m)
+        {
+            return &s_entries[i];
+        }
+    }
+
+    return NULL;
+}
+
+static float dr_parse_f32(const uint8_t *p)
+{
+    uint32_t u;
+    float    f;
+
+    u = (uint32_t)p[0]
+      | ((uint32_t)p[1] << 8)
+      | ((uint32_t)p[2] << 16)
+      | ((uint32_t)p[3] << 24);
+
+    (void)memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static void dr_pack_f32(uint8_t *p, float f)
+{
+    uint32_t u;
+
+    (void)memcpy(&u, &f, sizeof(u));
+
+    p[0] = (uint8_t)(u & 0xFFU);
+    p[1] = (uint8_t)((u >> 8) & 0xFFU);
+    p[2] = (uint8_t)((u >> 16) & 0xFFU);
+    p[3] = (uint8_t)((u >> 24) & 0xFFU);
+}
+
+static bool dr_send_set_angle(motor_t *m, float angle_deg)
+{
+    uint8_t  data[8];
+    uint16_t filter_raw;
+    float    f;
+
+    if ((m == NULL) || (s_tx == NULL) || (!isfinite(angle_deg)))
+    {
+        return false;
+    }
+
+    (void)memset(data, 0, sizeof(data));
+
+    /* 字节 0..3：目标角度（float32，单位度，小端） */
+    dr_pack_f32(&data[0], angle_deg);
+
+    /* 字节 4..5：目标转速（r/min * 100），mode=0 时不起作用 */
+    data[4] = 0U;
+    data[5] = 0U;
+
+    /* 字节 6..7：角度输入滤波带宽（Hz * 100） */
+    f = MOTOR_DRROBOT_FILTER_BW_HZ / 0.01f;
+    if (f < 0.0f)
+    {
+        f = 0.0f;
+    }
+    if (f > 65535.0f)
+    {
+        f = 65535.0f;
+    }
+    filter_raw = (uint16_t)f;
+
+    data[6] = (uint8_t)(filter_raw & 0xFFU);
+    data[7] = (uint8_t)((filter_raw >> 8) & 0xFFU);
+
+    return s_tx(m->can_bus,
+                (uint16_t)(m->ctrl_id | DR_CMD_SET_ANGLE_MODE0),
+                data, 8U);
+}
+
+static bool dr_send_estop(motor_t *m)
+{
+    uint8_t data[8];
+
+    if ((m == NULL) || (s_tx == NULL))
+    {
+        return false;
+    }
+
+    (void)memset(data, 0, sizeof(data));
+
+    /* 系统控制指令：order_num = 0x06（急停），order_flag = 0 */
+    data[0] = DR_ORDER_ESTOP;
+    data[1] = 0U;
+    data[2] = 0U;
+    data[3] = 0U;
+    data[4] = 0U;
+    data[5] = 0U;
+    data[6] = 0U;
+    data[7] = 0U;
+
+    return s_tx(m->can_bus,
+                (uint16_t)(m->ctrl_id | DR_CMD_SYSTEM),
+                data, 8U);
+}
+
+static bool dr_send_read(motor_t *m, uint16_t addr)
+{
+    uint8_t data[8];
+
+    if ((m == NULL) || (s_tx == NULL))
+    {
+        return false;
+    }
+
+    (void)memset(data, 0, sizeof(data));
+
+    /* 参数读取：data[0..1] 参数键码，data[2..3] 数据类型代号（0=float） */
+    data[0] = (uint8_t)(addr & 0xFFU);
+    data[1] = (uint8_t)((addr >> 8) & 0xFFU);
+    data[2] = (uint8_t)(DR_TYPE_FLOAT & 0xFFU);
+    data[3] = 0U;
+
+    return s_tx(m->can_bus,
+                (uint16_t)(m->ctrl_id | DR_CMD_READ_PROPERTY),
+                data, 8U);
+}
+
+/* ==========================================================================
+ *  驱动操作
+ * ========================================================================== */
+
+static bool dr_set_output(motor_t *m, float target)
+{
+    dr_entry_t *e = dr_find_entry(m);
+
+    m->cmd = target;   /* 单位：弧度（输出轴） */
+    if (e != NULL)
+    {
+        e->has_cmd = true;
+    }
+    return true;
+}
+
+static void dr_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32_t now_ms)
+{
+    dr_entry_t *e;
+    uint16_t    echo_addr;
+    uint16_t    echo_type;
+    float       value;
+
+    (void)now_ms;
+
+    if (m == NULL)
+    {
+        return;
+    }
+
+    e = dr_find_entry(m);
+    if ((e == NULL) || (!e->pending))
+    {
+        m->state.rx_err++;
+        return;
+    }
+
+    if (len != 8U)
+    {
+        m->state.rx_err++;
+        return;
+    }
+
+    /* 示例里响应帧前 4 字节为 0；若厂商回显参数键码/类型则一并校验 */
+    echo_addr = (uint16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
+    echo_type = (uint16_t)((uint16_t)data[2] | ((uint16_t)data[3] << 8));
+
+    if ((echo_addr != 0U) && (echo_addr != e->pending_addr))
+    {
+        m->state.rx_err++;
+        return;
+    }
+    if ((echo_type != 0U) && (echo_type != DR_TYPE_FLOAT))
+    {
+        m->state.rx_err++;
+        return;
+    }
+
+    value = dr_parse_f32(&data[4]);
+
+    switch (e->pending_addr)
+    {
+    case DR_ADDR_ANGLE:
+        m->state.pos_rad    = m->dir * (value * DR_DEG_TO_RAD);
+        m->state.raw_pos    = (int32_t)value;   /* 仅调试用：整数度 */
+        m->state.angle_init = true;
+        break;
+
+    case DR_ADDR_SPEED:
+        m->state.vel_rad_s = m->dir * (value * DR_TWO_PI / 60.0f);
+        break;
+
+    case DR_ADDR_TORQUE:
+        m->state.torque_nm = m->dir * value;
+        break;
+
+    case DR_ADDR_MOTOR_TEMP:
+        e->temp_motor = value;
+        m->state.temp_c = (e->temp_motor > e->temp_board)
+                        ? e->temp_motor : e->temp_board;
+        break;
+
+    case DR_ADDR_BOARD_TEMP:
+        e->temp_board = value;
+        m->state.temp_c = (e->temp_motor > e->temp_board)
+                        ? e->temp_motor : e->temp_board;
+        break;
+
+    default:
+        break;
+    }
+
+    e->pending = false;
+}
+
+static const motor_ops_t DR_OPS =
+{
+    .init        = NULL,
+    .set_output  = dr_set_output,
+    .enable      = NULL,
+    .on_feedback = dr_on_feedback,
+};
+
+/* ==========================================================================
+ *  对外接口
+ * ========================================================================== */
+
+void motor_drrobot_set_tx(can_tx_fn_t fn)
+{
+    s_tx = fn;
+}
+
+void motor_drrobot_reset(void)
+{
+    uint16_t i;
+
+    for (i = 0U; i < MOTOR_DRROBOT_MAX; i++)
+    {
+        s_entries[i].m            = NULL;
+        s_entries[i].pending      = false;
+        s_entries[i].has_cmd      = false;
+        s_entries[i].pending_addr = 0U;
+        s_entries[i].next_index   = 0U;
+        s_entries[i].last_req_ms  = 0U;
+        s_entries[i].temp_motor   = 0.0f;
+        s_entries[i].temp_board   = 0.0f;
+    }
+    s_count = 0U;
+}
+
+uint16_t motor_drrobot_count(void)
+{
+    return s_count;
+}
+
+bool motor_drrobot_attach(motor_t *m)
+{
+    uint16_t i;
+    uint16_t can_id;
+
+    if (m == NULL)
+    {
+        return false;
+    }
+
+    if (m->kind != MOTOR_KIND_DR_PD01)
+    {
+        return false;
+    }
+
+    /* ctrl_id 必须是 (CAN_ID << 5) 的基址 */
+    if ((m->ctrl_id & 0x1FU) != 0U)
+    {
+        return false;
+    }
+
+    can_id = (uint16_t)(m->ctrl_id >> 5);
+    if ((can_id < 1U) || (can_id > 63U))
+    {
+        return false;
+    }
+
+    if ((m->mode != MOTOR_MODE_OFF) && (m->mode != MOTOR_MODE_POSITION))
+    {
+        return false;
+    }
+
+    if (s_count >= MOTOR_DRROBOT_MAX)
+    {
+        return false;
+    }
+
+    for (i = 0U; i < s_count; i++)
+    {
+        if ((s_entries[i].m != NULL) &&
+            (s_entries[i].m->can_bus == m->can_bus) &&
+            (s_entries[i].m->ctrl_id == m->ctrl_id))
+        {
+            return false;
+        }
+    }
+
+    m->mode = MOTOR_MODE_POSITION;
+    m->ops  = &DR_OPS;
+
+    /* 参数读取响应的帧 ID 就是 (基址 | 0x1E)，注册给 motor_mgr 用 */
+    m->fb_id = (uint16_t)(m->ctrl_id | DR_CMD_READ_PROPERTY);
+
+    s_entries[s_count].m            = m;
+    s_entries[s_count].pending      = false;
+    s_entries[s_count].has_cmd      = false;
+    s_entries[s_count].pending_addr = 0U;
+    s_entries[s_count].next_index   = 0U;
+    s_entries[s_count].last_req_ms  = 0U;
+    s_entries[s_count].temp_motor   = 0.0f;
+    s_entries[s_count].temp_board   = 0.0f;
+
+    s_count++;
+
+    return true;
+}
+
+uint8_t motor_drrobot_flush(void)
+{
+    uint16_t i;
+    uint8_t  sent = 0U;
+
+    if (s_tx == NULL)
+    {
+        return 0U;
+    }
+
+    for (i = 0U; i < s_count; i++)
+    {
+        motor_t *m = s_entries[i].m;
+        bool     ok;
+
+        if (m == NULL)
+        {
+            continue;
+        }
+
+        if ((m->mode == MOTOR_MODE_POSITION) && s_entries[i].has_cmd)
+        {
+            float angle_deg = m->dir * m->cmd * DR_RAD_TO_DEG;
+
+            ok = dr_send_set_angle(m, angle_deg);
+        }
+        else
+        {
+            /* 非位置模式或还没下发过目标：发急停。
+             * 绝不能拿 cmd 的默认值 0° 去命令电机。 */
+            ok = dr_send_estop(m);
+        }
+
+        if (ok)
+        {
+            sent++;
+        }
+    }
+
+    return sent;
+}
+
+void motor_drrobot_poll(uint32_t now_ms)
+{
+    uint16_t i;
+
+    if (s_tx == NULL)
+    {
+        return;
+    }
+
+    for (i = 0U; i < s_count; i++)
+    {
+        dr_entry_t *e = &s_entries[i];
+        motor_t    *m = e->m;
+        uint16_t    addr;
+
+        if (m == NULL)
+        {
+            continue;
+        }
+
+        if (e->pending)
+        {
+            if ((now_ms - e->last_req_ms) > DR_POLL_TIMEOUT_MS)
+            {
+                e->pending = false;
+            }
+            else
+            {
+                continue;
+            }
+        }
+
+        if ((now_ms - e->last_req_ms) < DR_POLL_INTERVAL_MS)
+        {
+            continue;
+        }
+
+        addr = k_poll_addrs[e->next_index];
+
+        if (dr_send_read(m, addr))
+        {
+            e->pending     = true;
+            e->pending_addr = addr;
+            e->next_index  = (uint16_t)((e->next_index + 1U) % DR_POLL_COUNT);
+        }
+
+        e->last_req_ms = now_ms;
+    }
+}
+
+bool motor_drrobot_estop(motor_t *m)
+{
+    if ((m == NULL) || (m->ops != &DR_OPS))
+    {
+        return false;
+    }
+
+    return dr_send_estop(m);
+}

@@ -41,6 +41,7 @@ set(FW_LIB_SOURCES
     ../modules/motor/motor_mgr.c
     ../modules/motor/motor_dji.c
     ../modules/motor/motor_dm.c
+    ../modules/motor/motor_drrobot.c
     ../app/state_machine/sm_core.c
     ../app/state_machine/sm_sentry.c
 )
@@ -81,3 +82,4 @@ fw_add_test(test_gimbal test_gimbal.c)
 fw_add_test(test_motor test_motor.c)
 fw_add_test(test_dji test_dji.c)
 fw_add_test(test_dm test_dm.c)
+fw_add_test(test_drrobot test_drrobot.c)

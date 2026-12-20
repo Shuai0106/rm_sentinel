@@ -82,6 +82,7 @@ typedef struct
     float    torque_nm;     /**< 输出轴力矩 */
     float    current_a;     /**< 电流 */
     float    temp_c;        /**< 温度 */
+    uint8_t  error_code;    /**< 驱动器错误码（不同厂商含义不同） */
 
     int32_t  raw_pos;       /**< 原始编码器值，仅调试用 */
     uint32_t last_rx_ms;    /**< 最近一次收到反馈的时刻 */
@@ -133,6 +134,13 @@ struct motor
     const motor_ops_t *ops;
 
     float              cmd;         /**< 最近一次下发的目标（已限幅），供驱动打包时读取 */
+
+    /* MIT 模式附加量（由 motor_set_mit 写入，驱动打包时读取） */
+    float              mit_vel_rad_s;
+    float              mit_kp;
+    float              mit_kd;
+    float              mit_torque_nm;
+
     motor_state_t      state;
 };
 
@@ -149,6 +157,18 @@ void motor_init_defaults(motor_t *m, const char *name, motor_kind_t kind,
  * @return false 表示参数非法或驱动未就绪
  */
 bool motor_set(motor_t *m, float target);
+
+/**
+ * @brief MIT 模式下发（目标 + 速度/刚度/阻尼/前馈力矩）
+ * @note  pos 会被 limit_min/limit_max 限幅；kp/kd 不允许为负
+ * @return false 表示参数非法、模式不是 MIT、或驱动未就绪
+ */
+bool motor_set_mit(motor_t *m, float pos, float vel, float kp, float kd, float torque);
+
+/**
+ * @brief 使能/失能（驱动不支持时返回 false）
+ */
+bool motor_enable(motor_t *m, bool on);
 
 /**
  * @brief 周期调用：维护 online 标志

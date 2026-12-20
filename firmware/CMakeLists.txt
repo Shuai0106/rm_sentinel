@@ -1,4 +1,4 @@
-﻿# =============================================================================
+# =============================================================================
 #  firmware/  —— 自写代码（app / modules / drivers / bsp / config）
 #  由顶层 CMakeLists.txt 通过 add_subdirectory(firmware) 引入
 #  CubeMX 重新生成代码不会触碰本目录
@@ -123,6 +123,7 @@ set(FW_SOURCES
     modules/motor/motor.c
     modules/motor/motor_mgr.c
     modules/motor/motor_dji.c
+    modules/motor/motor_dm.c
 
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c

@@ -76,6 +76,10 @@ void motor_init_defaults(motor_t *m, const char *name, motor_kind_t kind,
     m->timeout_ms  = MOTOR_DEFAULT_TIMEOUT_MS;
     m->ops         = NULL;
     m->cmd         = 0.0f;
+    m->mit_vel_rad_s = 0.0f;
+    m->mit_kp        = 0.0f;
+    m->mit_kd        = 0.0f;
+    m->mit_torque_nm = 0.0f;
 
     motor_reset_state(m);
 }
@@ -92,6 +96,7 @@ void motor_reset_state(motor_t *m)
     m->state.torque_nm  = 0.0f;
     m->state.current_a  = 0.0f;
     m->state.temp_c     = 0.0f;
+    m->state.error_code = 0U;
     m->state.raw_pos    = 0;
     m->state.last_rx_ms = 0U;
     m->state.rx_count   = 0U;
@@ -124,6 +129,54 @@ bool motor_set(motor_t *m, float target)
     limited = clampf(target, m->limit_min, m->limit_max);
 
     return m->ops->set_output(m, limited);
+}
+
+bool motor_set_mit(motor_t *m, float pos, float vel, float kp, float kd, float torque)
+{
+    float limited;
+
+    if (!cfg_valid(m))
+    {
+        return false;
+    }
+
+    if (m->mode != MOTOR_MODE_MIT)
+    {
+        return false;
+    }
+
+    if ((!isfinite(pos)) || (!isfinite(vel)) ||
+        (!isfinite(kp)) || (!isfinite(kd)) || (!isfinite(torque)))
+    {
+        return false;
+    }
+
+    if ((kp < 0.0f) || (kd < 0.0f))
+    {
+        return false;
+    }
+
+    limited = clampf(pos, m->limit_min, m->limit_max);
+
+    m->mit_vel_rad_s = vel;
+    m->mit_kp        = kp;
+    m->mit_kd        = kd;
+    m->mit_torque_nm = torque;
+
+    return m->ops->set_output(m, limited);
+}
+
+bool motor_enable(motor_t *m, bool on)
+{
+    if (!cfg_valid(m))
+    {
+        return false;
+    }
+    if (m->ops->enable == NULL)
+    {
+        return false;
+    }
+    return m->ops->enable(m, on);
 }
 
 void motor_update(motor_t *m, uint32_t now_ms)

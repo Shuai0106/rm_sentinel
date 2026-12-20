@@ -17,6 +17,17 @@
 #include "motor_drrobot.h"
 #include "motor_mgr.h"
 
+/* S0 临时调试：上板验证 CAN1/CAN2 收帧链路用。
+ * 置 1 时打印每路出现的新 ID、每 2 s 的取帧计数/丢帧计数，以及 ESR 变化。
+ * 仅用于 S0 上板验证，不是正式功能；验证完置回 0。 */
+#ifndef APP_CAN_DEBUG
+#define APP_CAN_DEBUG           1
+#endif
+
+#if (APP_CAN_DEBUG == 1)
+#include "can.h"
+#endif
+
 #undef  LOG_TAG
 #define LOG_TAG "app"
 
@@ -53,6 +64,101 @@ static void app_fault_selftest(void)
 }
 #endif
 
+#if (APP_CAN_DEBUG == 1)
+#define APP_CAN_DBG_PERIOD_MS   2000U
+
+typedef struct
+{
+    uint32_t rx_frames;   /* 主循环从 can_drv 队列取出的帧数 */
+    uint16_t ids[8];      /* 记录出现过的不同 ID（用于对照 ID 表） */
+    uint8_t  id_count;
+    bool     id_overflow;
+} app_can_dbg_bus_t;
+
+static app_can_dbg_bus_t s_can_dbg[2];
+static uint32_t s_can_dbg_last_ms;
+static uint32_t s_can_dbg_last_esr1;
+static uint32_t s_can_dbg_last_esr2;
+
+static void app_can_dbg_init(void)
+{
+    s_can_dbg[0].rx_frames = 0U;
+    s_can_dbg[0].id_count = 0U;
+    s_can_dbg[0].id_overflow = false;
+    s_can_dbg[1] = s_can_dbg[0];
+    s_can_dbg_last_ms = HAL_GetTick();
+    s_can_dbg_last_esr1 = 0U;
+    s_can_dbg_last_esr2 = 0U;
+}
+
+static void app_can_dbg_on_frame(const can_rx_frame_t *f)
+{
+    app_can_dbg_bus_t *d;
+    uint8_t i;
+
+    if ((f->bus != 1U) && (f->bus != 2U))
+    {
+        return;
+    }
+
+    d = &s_can_dbg[f->bus - 1U];
+    d->rx_frames++;
+
+    for (i = 0U; i < d->id_count; i++)
+    {
+        if (d->ids[i] == f->id)
+        {
+            return;
+        }
+    }
+
+    /* 每路出现新 ID 时打印一次，作为收到标准帧和对照 ID 表的直接证据 */
+    if (d->id_count < (uint8_t)(sizeof(d->ids) / sizeof(d->ids[0])))
+    {
+        d->ids[d->id_count] = f->id;
+        d->id_count++;
+        LOG_I("can%u id=0x%03X len=%u",
+              (unsigned)f->bus, (unsigned)f->id, (unsigned)f->len);
+    }
+    else if (!d->id_overflow)
+    {
+        d->id_overflow = true;
+        LOG_W("can%u more ids not listed", (unsigned)f->bus);
+    }
+}
+
+static void app_can_dbg_tick(uint32_t now_ms)
+{
+    uint32_t esr1;
+    uint32_t esr2;
+
+    esr1 = hcan1.Instance->ESR;
+    esr2 = hcan2.Instance->ESR;
+
+    /* 错误状态在两次周期打印之间发生变化时立即告警（LEC/TEC/REC 都看得到） */
+    if ((esr1 != s_can_dbg_last_esr1) || (esr2 != s_can_dbg_last_esr2))
+    {
+        s_can_dbg_last_esr1 = esr1;
+        s_can_dbg_last_esr2 = esr2;
+        LOG_W("can esr1=0x%08lX esr2=0x%08lX",
+              (unsigned long)esr1, (unsigned long)esr2);
+    }
+
+    if ((uint32_t)(now_ms - s_can_dbg_last_ms) < APP_CAN_DBG_PERIOD_MS)
+    {
+        return;
+    }
+    s_can_dbg_last_ms = now_ms;
+
+    LOG_I("can rx1=%lu rx2=%lu drop=%lu esr1=0x%08lX esr2=0x%08lX",
+          (unsigned long)s_can_dbg[0].rx_frames,
+          (unsigned long)s_can_dbg[1].rx_frames,
+          (unsigned long)can_drv_rx_drop_count(),
+          (unsigned long)esr1,
+          (unsigned long)esr2);
+}
+#endif /* APP_CAN_DEBUG */
+
 void app_init(void)
 {
     board_init();
@@ -79,6 +185,10 @@ void app_init(void)
         LOG_E("can: init failed");
     }
 
+#if (APP_CAN_DEBUG == 1)
+    app_can_dbg_init();
+#endif
+
 #if (APP_FAULT_SELFTEST == 1)
     app_fault_selftest();
 #endif
@@ -92,7 +202,14 @@ void app_run(void)
     while (can_drv_receive(&frame))
     {
         (void)motor_mgr_dispatch(frame.bus, frame.id, frame.data, frame.len, now_ms);
+#if (APP_CAN_DEBUG == 1)
+        app_can_dbg_on_frame(&frame);
+#endif
     }
+
+#if (APP_CAN_DEBUG == 1)
+    app_can_dbg_tick(now_ms);
+#endif
 
     motor_mgr_tick(now_ms);
 

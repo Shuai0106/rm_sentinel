@@ -92,6 +92,15 @@ static void make_gm6020(motor_t *m, uint16_t fb_id, float dir)
     m->limit_max =  24.0f;
 }
 
+static void make_m2006(motor_t *m, uint16_t fb_id, float dir)
+{
+    motor_init_defaults(m, "m2006", MOTOR_KIND_M2006, CAN_BUS_MOTOR,
+                        CANID_DJI_CURRENT_1_4, fb_id, 36.0f, dir);
+    m->mode      = MOTOR_MODE_CURRENT;
+    m->limit_min = -10.0f;
+    m->limit_max =  10.0f;
+}
+
 /* ------------------------------------------------------------ 测试 */
 
 static void test_attach_ok(void)
@@ -392,18 +401,100 @@ static void test_flush_without_tx(void)
     CHECK(motor_dji_flush() == 0U);
 }
 
+static void test_attach_m2006(void)
+{
+    motor_t m;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m2006(&m, CANID_M2006_FEED_FB, 1.0f);
+    CHECK(motor_dji_attach(&m));
+    CHECK(motor_dji_count() == 1U);
+}
+
+static void test_encode_m2006_current(void)
+{
+    motor_t m;
+    const frame_t *f;
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+    frames_clear();
+
+    make_m2006(&m, CANID_M2006_FEED_FB, 1.0f);   /* ID 3 -> 槽位 2 */
+    CHECK(motor_dji_attach(&m));
+
+    CHECK(motor_set(&m, 10.0f));
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_CURRENT_1_4);
+    CHECK(f != NULL);
+    CHECK(f->len == 8U);
+    CHECK(frame_s16(f, 0) == 0);
+    CHECK(frame_s16(f, 1) == 0);
+    CHECK(frame_s16(f, 2) == 10000);
+    CHECK(frame_s16(f, 3) == 0);
+
+    frames_clear();
+    CHECK(motor_set(&m, -10.0f));
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_CURRENT_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 2) == -10000);
+}
+
+static void test_feedback_m2006(void)
+{
+    motor_t m;
+    uint8_t data[8];
+
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+
+    make_m2006(&m, CANID_M2006_FEED_FB, 1.0f);
+    CHECK(motor_dji_attach(&m));
+
+    /* 首帧：角度 4096，rpm 100，实际转矩电流 10000 -> 10A，data[6] 无意义 */
+    data[0] = 0x00; data[1] = 0x10;
+    data[2] = 0x64; data[3] = 0x00;
+    data[4] = 0x10; data[5] = 0x27;   /* 10000 */
+    data[6] = 123U; data[7] = 0U;
+
+    m.ops->on_feedback(&m, data, 8U, 100U);
+    CHECK(m.state.angle_init);
+    CHECK(fabsf(m.state.pos_rad) < 1e-6f);
+    CHECK(fabsf(m.state.current_a - 10.0f) < 1e-3f);
+    CHECK(fabsf(m.state.temp_c) < 1e-6f);      /* C610 无温度反馈 */
+
+    {
+        float expect = 100.0f * TWO_PI_F / 60.0f / 36.0f;
+        CHECK(fabsf(m.state.vel_rad_s - expect) < 1e-4f);
+    }
+
+    /* 第二帧：前进 4 个计数，按 36:1 折算 */
+    data[0] = 0x04; data[1] = 0x10;
+    m.ops->on_feedback(&m, data, 8U, 110U);
+    {
+        float expect = 4.0f * TWO_PI_F / 8192.0f / 36.0f;
+        CHECK(fabsf(m.state.pos_rad - expect) < 1e-6f);
+    }
+}
+
 int main(void)
 {
     printf("run: dji\n");
     test_attach_ok();
+    test_attach_m2006();
     test_attach_rejects_wrong_ctrl_id();
     test_attach_rejects_bad_id();
     test_attach_rejects_duplicate_slot();
     test_encode_m3508_current();
+    test_encode_m2006_current();
     test_encode_gm6020_voltage();
     test_flush_two_groups();
     test_mode_off_sends_zero();
     test_feedback_basic();
+    test_feedback_m2006();
     test_feedback_wraparound();
     test_feedback_dir_flip();
     test_feedback_bad_frame();

@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    motor_dji.c
-  * @brief   大疆 M3508(C620) / GM6020 驱动实现
+  * @brief   大疆 M3508(C620) / M2006(C610) / GM6020 驱动实现
   ******************************************************************************
   */
 #include "motor_dji.h"
@@ -27,6 +27,13 @@
 /** M3508 电流量程：±16384 <-> ±20A ★ */
 #define DJI_M3508_CUR_RAW   16384.0f
 #define DJI_M3508_CUR_A     20.0f
+
+/** M2006 减速比 36:1 ★（P36） */
+#define DJI_M2006_GEAR      36.0f
+
+/** M2006+C610 电流量程：±10000 <-> ±10A ★（C610 手册） */
+#define DJI_M2006_CUR_RAW   10000.0f
+#define DJI_M2006_CUR_A     10.0f
 
 /** GM6020 电压量程：±30000 <-> ±24V（未标 ★，按通行值） */
 #define DJI_GM6020_VOL_RAW  30000.0f
@@ -82,7 +89,7 @@ static uint8_t dji_index_of(const motor_t *m)
 {
     int32_t id;
 
-    if (m->kind == MOTOR_KIND_M3508)
+    if ((m->kind == MOTOR_KIND_M3508) || (m->kind == MOTOR_KIND_M2006))
     {
         /* 反馈 0x201~0x208 -> 1~8 */
         id = (int32_t)m->fb_id - 0x200;
@@ -135,7 +142,7 @@ static uint16_t dji_expected_ctrl_id(const motor_t *m)
         return 0xFFFFU;
     }
 
-    if (m->kind == MOTOR_KIND_M3508)
+    if ((m->kind == MOTOR_KIND_M3508) || (m->kind == MOTOR_KIND_M2006))
     {
         /* 1~4 -> 0x200 电流；5~8 -> 0x1FF 电流 */
         return (id <= 4U) ? 0x200U : 0x1FFU;
@@ -167,22 +174,37 @@ static int32_t dji_encode(const motor_t *m)
         return 0;
     }
 
-    if (m->kind == MOTOR_KIND_M3508)
+    if ((m->kind == MOTOR_KIND_M3508) || (m->kind == MOTOR_KIND_M2006))
     {
+        float cur_max;
+        float cur_raw;
+
         if (m->mode != MOTOR_MODE_CURRENT)
         {
             return 0;
         }
-        if (v > DJI_M3508_CUR_A)
+
+        if (m->kind == MOTOR_KIND_M2006)
         {
-            v = DJI_M3508_CUR_A;
+            cur_max = DJI_M2006_CUR_A;
+            cur_raw = DJI_M2006_CUR_RAW;
         }
-        if (v < -DJI_M3508_CUR_A)
+        else
         {
-            v = -DJI_M3508_CUR_A;
+            cur_max = DJI_M3508_CUR_A;
+            cur_raw = DJI_M3508_CUR_RAW;
         }
-        return clamp_i32(round_i32(v / DJI_M3508_CUR_A * DJI_M3508_CUR_RAW),
-                         -16384, 16384);
+
+        if (v > cur_max)
+        {
+            v = cur_max;
+        }
+        if (v < -cur_max)
+        {
+            v = -cur_max;
+        }
+        return clamp_i32(round_i32(v / cur_max * cur_raw),
+                         (int32_t)-cur_raw, (int32_t)cur_raw);
     }
 
     /* GM6020 */
@@ -275,6 +297,10 @@ static void dji_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32
     {
         cur_a = (float)cur / DJI_M3508_CUR_FB_RAW * DJI_M3508_CUR_A;
     }
+    else if (m->kind == MOTOR_KIND_M2006)
+    {
+        cur_a = (float)cur / DJI_M2006_CUR_RAW * DJI_M2006_CUR_A;
+    }
     else
     {
         cur_a = (float)cur / DJI_GM6020_CUR_RAW * DJI_GM6020_CUR_A;
@@ -284,7 +310,15 @@ static void dji_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32
     /* 扭矩需要 Kt 标定，DJI 反馈只给电流，本驱动不猜 */
     m->state.torque_nm = 0.0f;
 
-    m->state.temp_c = (float)data[6];
+    /* C610 的 data[6] 是 Null，没有温度；不能当 0℃ 解读成温度 */
+    if (m->kind == MOTOR_KIND_M2006)
+    {
+        m->state.temp_c = 0.0f;
+    }
+    else
+    {
+        m->state.temp_c = (float)data[6];
+    }
 }
 
 static bool dji_set_output(motor_t *m, float target)
@@ -337,7 +371,9 @@ bool motor_dji_attach(motor_t *m)
         return false;
     }
 
-    if ((m->kind != MOTOR_KIND_M3508) && (m->kind != MOTOR_KIND_GM6020))
+    if ((m->kind != MOTOR_KIND_M3508) &&
+        (m->kind != MOTOR_KIND_M2006) &&
+        (m->kind != MOTOR_KIND_GM6020))
     {
         return false;
     }

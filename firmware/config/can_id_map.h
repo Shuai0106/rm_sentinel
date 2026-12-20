@@ -87,6 +87,10 @@ extern "C" {
 #define CANID_M3508_FRIC_R          2U
 #define CANID_M3508_FRIC_R_FB       0x202U
 
+/** 拨弹盘：M2006，C610 ID = 3（与 M3508 共用 0x200 电流帧） */
+#define CANID_M2006_FEED            3U
+#define CANID_M2006_FEED_FB         0x203U
+
 /* ==========================================================================
  *  大然 PD-01-45D（PITCH）
  *
@@ -115,6 +119,15 @@ extern "C" {
 
 #if (CANID_M3508_FRIC_L_FB > 0x204U) || (CANID_M3508_FRIC_R_FB > 0x204U)
 #error "M3508 的 ID 只能用 1~4，否则反馈 ID 会与 GM6020 的 0x205~0x20B 重叠"
+#endif
+
+#if (CANID_M2006_FEED_FB > 0x204U)
+#error "M2006 的 ID 只能用 1~4，否则反馈 ID 会与 GM6020 重叠"
+#endif
+
+#if (CANID_M2006_FEED_FB == CANID_M3508_FRIC_L_FB) || \
+    (CANID_M2006_FEED_FB == CANID_M3508_FRIC_R_FB)
+#error "M2006 与 M3508 的反馈 ID 不能重复"
 #endif
 
 #ifdef __cplusplus

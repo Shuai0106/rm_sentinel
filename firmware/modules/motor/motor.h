@@ -56,6 +56,7 @@ typedef enum
     MOTOR_KIND_DM4310,      /**< 达妙 4310，MIT 模式 */
     MOTOR_KIND_GM6020,      /**< 大疆 GM6020，电压控制 */
     MOTOR_KIND_M3508,       /**< 大疆 M3508 + C620，电流控制 */
+    MOTOR_KIND_M2006,       /**< 大疆 M2006 + C610，电流控制 */
     MOTOR_KIND_DR_PD01,     /**< 大然 PD-01-45D，参数化指令 */
 } motor_kind_t;
 
@@ -65,7 +66,7 @@ typedef enum
 typedef enum
 {
     MOTOR_MODE_OFF = 0,
-    MOTOR_MODE_CURRENT,     /**< 目标为电流，单位 A（M3508） */
+    MOTOR_MODE_CURRENT,     /**< 目标为电流，单位 A（M3508 / M2006） */
     MOTOR_MODE_VOLTAGE,     /**< 目标为电压，单位 V（GM6020） */
     MOTOR_MODE_VELOCITY,    /**< 目标为角速度，单位 rad/s */
     MOTOR_MODE_POSITION,    /**< 目标为角度，单位 rad（大然） */

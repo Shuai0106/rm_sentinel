@@ -2,12 +2,14 @@
 CAD.formats=
 CAD.pinconfig=
 CAD.provider=
-CAN1.AWUM=ENABLE
+CAN1.ABOM=ENABLE
+CAN1.AWUM=DISABLE
 CAN1.BS1=CAN_BS1_5TQ
 CAN1.CalculateBaudRate=1000000
 CAN1.CalculateTimeBit=1000
 CAN1.CalculateTimeQuantum=142.85714285714286
-CAN1.IPParameters=CalculateTimeQuantum,CalculateTimeBit,CalculateBaudRate,Prescaler,BS1,AWUM
+CAN1.IPParameters=CalculateTimeQuantum,CalculateTimeBit,CalculateBaudRate,Prescaler,BS1,AWUM,NART,ABOM
+CAN1.NART=ENABLE
 CAN1.Prescaler=6
 CAN2.ABOM=ENABLE
 CAN2.AWUM=DISABLE

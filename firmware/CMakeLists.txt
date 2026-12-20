@@ -102,6 +102,7 @@ set(FW_SOURCES
     bsp/board.c
 
     drivers/uart/uart_drv.c
+    drivers/can/can_drv.c
 
     modules/common/crc.c
 

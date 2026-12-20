@@ -8,8 +8,14 @@
 
 #include "board.h"
 #include "build_info.h"
+#include "can_drv.h"
 #include "fault.h"
 #include "log.h"
+#include "main.h"
+#include "motor_dji.h"
+#include "motor_dm.h"
+#include "motor_drrobot.h"
+#include "motor_mgr.h"
 
 #undef  LOG_TAG
 #define LOG_TAG "app"
@@ -59,6 +65,20 @@ void app_init(void)
 
     LOG_I("cpu: %lu Hz", (unsigned long)board_cpu_hz());
 
+    motor_mgr_init();
+
+    if (can_drv_init())
+    {
+        motor_dji_set_tx(can_drv_tx);
+        motor_dm_set_tx(can_drv_tx);
+        motor_drrobot_set_tx(can_drv_tx);
+        LOG_I("can: started");
+    }
+    else
+    {
+        LOG_E("can: init failed");
+    }
+
 #if (APP_FAULT_SELFTEST == 1)
     app_fault_selftest();
 #endif
@@ -66,6 +86,16 @@ void app_init(void)
 
 void app_run(void)
 {
-    /* 目前为空。
-     * 下一步会在这里启动 FreeRTOS 调度器。 */
+    uint32_t       now_ms = HAL_GetTick();
+    can_rx_frame_t frame;
+
+    while (can_drv_receive(&frame))
+    {
+        (void)motor_mgr_dispatch(frame.bus, frame.id, frame.data, frame.len, now_ms);
+    }
+
+    motor_mgr_tick(now_ms);
+
+    /* 大然参数轮询：内部会按 2 ms 间隔限速；没有登记电机时为空操作 */
+    motor_drrobot_poll(now_ms);
 }

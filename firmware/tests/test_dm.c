@@ -223,6 +223,44 @@ static void test_pack_extremes(void)
     }
 }
 
+static void test_pmax_matches_measured_value(void)
+{
+    CHECK(fabsf(DM4310_P_MAX_RAD - 12.5664f) < 1e-6f);
+    CHECK(fabsf(DM4310_V_MAX_RAD_S - 30.0f) < 1e-6f);
+    CHECK(fabsf(DM4310_T_MAX_NM - 10.0f) < 1e-6f);
+}
+
+static void test_mit_limits_saturate(void)
+{
+    motor_t m;
+    const frame_t *f;
+
+    motor_dm_reset();
+    motor_dm_set_tx(fake_tx);
+    frames_clear();
+
+    make_dm(&m, "m", CANID_DM_YAW_BIG, CANID_DM_YAW_BIG_FB, 1.0f);
+    CHECK(motor_dm_attach(&m));
+
+    /* 位置超出 P_MAX 由 motor_t 限位钳到 12.5664；速度 1000 由协议量程
+     * 钳到 V_MAX=30；两者都必须体现在实际发出的帧里。 */
+    CHECK(motor_set_mit(&m, 100.0f, 1000.0f, 0.0f, 0.0f, 0.0f));
+    CHECK(m.cmd == DM4310_P_MAX_RAD);
+
+    CHECK(motor_dm_flush() == 1U);
+    f = find_frame(CANID_DM_YAW_BIG);
+    CHECK(f != NULL);
+    CHECK(f->len == 8U);
+    CHECK(f->data[0] == 0xFFU);
+    CHECK(f->data[1] == 0xFFU);
+    CHECK(f->data[2] == 0xFFU);   /* v_raw 高 8 位 = 0xFF */
+    CHECK(f->data[3] == 0xF0U);   /* v_raw 低 4 位 = 0xF，kp 高 4 位 = 0 */
+    CHECK(f->data[4] == 0x00U);
+    CHECK(f->data[5] == 0x00U);
+    CHECK(f->data[6] == 0x07U);   /* kd 低 4 位 = 0，力矩零点 0x7FF 的高 4 位 = 7 */
+    CHECK(f->data[7] == 0xFFU);   /* 力矩零点 0x7FF 的低 8 位 */
+}
+
 static void test_set_mit_rejects_negative_gains(void)
 {
     motor_t m;
@@ -248,10 +286,11 @@ static void test_feedback_decode(void)
     make_dm(&m, "m", CANID_DM_YAW_BIG, CANID_DM_YAW_BIG_FB, 1.0f);
     CHECK(motor_dm_attach(&m));
 
-    /* 位置 0x8000、速度 0x800、力矩 0x800，均接近量程中点 */
-    data[0] = 0x80U; data[1] = 0x00U;
-    data[2] = 0x80U; data[3] = 0x08U; data[4] = 0x00U;
-    data[5] = 40U;   data[6] = 45U;   data[7] = 0U;
+    /* V1.1 反馈帧：data[0]=(ERR<<4)|ID = 0x11（ID1，ERR1=使能正常）
+     * data[1..2]=POS 0x8000，data[3]=0x80，data[4]=0x08 -> VEL 0x800、TORQUE 0x800
+     * data[5]=0x00（力矩低字节），data[6]=40（MOS），data[7]=45（线圈） */
+    data[0] = 0x11U; data[1] = 0x80U; data[2] = 0x00U; data[3] = 0x80U;
+    data[4] = 0x08U; data[5] = 0x00U; data[6] = 40U;   data[7] = 45U;
 
     m.ops->on_feedback(&m, data, 8U, 100U);
 
@@ -259,15 +298,55 @@ static void test_feedback_decode(void)
     CHECK(fabsf(m.state.vel_rad_s - 0.0073260f) < 1e-4f);
     CHECK(fabsf(m.state.torque_nm - 0.0024420f) < 1e-4f);
     CHECK(fabsf(m.state.temp_c - 45.0f) < 1e-3f);
-    CHECK(m.state.error_code == 0U);
+    CHECK(m.state.error_code == 1U);          /* ERR=1 使能正常 */
     CHECK(m.state.raw_pos == 0x8000);
     CHECK(m.state.angle_init);
     CHECK(fabsf(m.state.current_a) < 1e-6f);
+    CHECK(m.state.rx_err == 0U);
 
-    /* 错误码非零也要解析出来 */
-    data[7] = 5U;
+    /* ERR=0 失能也是合法状态 */
+    data[0] = 0x01U;
+    m.ops->on_feedback(&m, data, 8U, 105U);
+    CHECK(m.state.error_code == 0U);
+
+    /* ERR=0xA 过流：高半字节要原样解出来，不能当温度 */
+    data[0] = 0xA1U;
     m.ops->on_feedback(&m, data, 8U, 110U);
-    CHECK(m.state.error_code == 5U);
+    CHECK(m.state.error_code == 0x0AU);
+
+    /* data[0] 低 4 位是 CAN_ID：发给 ID1 的帧却写 ID2，必须丢弃并计 rx_err */
+    data[0] = 0x12U;
+    m.ops->on_feedback(&m, data, 8U, 115U);
+    CHECK(m.state.rx_err == 1U);
+    CHECK(m.state.error_code == 0x0AU);       /* 未被错帧污染 */
+}
+
+static void test_feedback_decode_measured_frame(void)
+{
+    motor_t m;
+    uint8_t data[8];
+
+    /* S1 上板实测帧：92 6F AD 7F F7 FE 17 16（ID2，ERR9 欠压；静止、室温）
+     * 期望：位置约 -1.604 rad，速度≈-0.00732 rad/s，力矩≈-0.00733 N·m，
+     *       MOS 23℃、线圈 22℃。用这张真实帧防回归到旧布局。 */
+    motor_dm_reset();
+    motor_dm_set_tx(fake_tx);
+
+    make_dm(&m, "fold", CANID_DM_FOLD, CANID_DM_FOLD_FB, 1.0f);
+    CHECK(motor_dm_attach(&m));
+
+    data[0] = 0x92U; data[1] = 0x6FU; data[2] = 0xADU; data[3] = 0x7FU;
+    data[4] = 0xF7U; data[5] = 0xFEU; data[6] = 0x17U; data[7] = 0x16U;
+
+    m.ops->on_feedback(&m, data, 8U, 100U);
+
+    CHECK(m.state.rx_err == 0U);
+    CHECK(m.state.error_code == 9U);          /* 欠压 */
+    CHECK(m.state.raw_pos == 0x6FAD);
+    CHECK(fabsf(m.state.pos_rad - (-1.60246f)) < 1e-4f);
+    CHECK(fabsf(m.state.vel_rad_s - (-0.0073260f)) < 1e-4f);
+    CHECK(fabsf(m.state.torque_nm - (-0.0073260f)) < 1e-4f);
+    CHECK(fabsf(m.state.temp_c - 23.0f) < 1e-6f);
 }
 
 static void test_feedback_dir_flip(void)
@@ -281,15 +360,15 @@ static void test_feedback_dir_flip(void)
     make_dm(&m, "m", CANID_DM_YAW_BIG, CANID_DM_YAW_BIG_FB, -1.0f);
     CHECK(motor_dm_attach(&m));
 
-    data[0] = 0x80U; data[1] = 0x00U;
-    data[2] = 0x80U; data[3] = 0x08U; data[4] = 0x00U;
-    data[5] = 40U;   data[6] = 45U;   data[7] = 0U;
+    data[0] = 0x11U; data[1] = 0x80U; data[2] = 0x00U; data[3] = 0x80U;
+    data[4] = 0x08U; data[5] = 0x00U; data[6] = 40U;   data[7] = 45U;
 
     m.ops->on_feedback(&m, data, 8U, 100U);
 
     CHECK(m.state.pos_rad < 0.0f);
     CHECK(m.state.vel_rad_s < 0.0f);
     CHECK(m.state.torque_nm < 0.0f);
+    CHECK(fabsf(m.state.pos_rad + 0.0001907f) < 1e-4f);
 }
 
 static void test_feedback_bad_len(void)
@@ -403,8 +482,11 @@ int main(void)
     test_attach_rejects_duplicate();
     test_pack_zero();
     test_pack_extremes();
+    test_pmax_matches_measured_value();
+    test_mit_limits_saturate();
     test_set_mit_rejects_negative_gains();
     test_feedback_decode();
+    test_feedback_decode_measured_frame();
     test_feedback_dir_flip();
     test_feedback_bad_len();
     test_enable_disable();

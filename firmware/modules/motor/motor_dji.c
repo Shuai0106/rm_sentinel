@@ -35,12 +35,13 @@
 #define DJI_M2006_CUR_RAW   10000.0f
 #define DJI_M2006_CUR_A     10.0f
 
-/** GM6020 电压量程：±30000 <-> ±24V（未标 ★，按通行值） */
-#define DJI_GM6020_VOL_RAW  30000.0f
-#define DJI_GM6020_VOL_V    24.0f
+/** GM6020 电压控制量程：±25000 <-> ±25V（1 LSB = 1 mV）★
+ *  依据 RoboMaster GM6020 使用说明（2023-10-13）：「电压给定值范围 -25000~0~25000」 */
+#define DJI_GM6020_VOL_RAW  25000.0f
+#define DJI_GM6020_VOL_V    25.0f
 
-/** GM6020 反馈电流量程：±30000 <-> ±3A（未标 ★，按通行值） */
-#define DJI_GM6020_CUR_RAW  30000.0f
+/** GM6020 反馈实际转矩电流：±16384 <-> ±3A ★（与官方电流给定满量程一致） */
+#define DJI_GM6020_CUR_RAW  16384.0f
 #define DJI_GM6020_CUR_A    3.0f
 
 /** M3508 反馈电流量程与指令一致 ★ */
@@ -167,7 +168,9 @@ static int32_t dji_encode(const motor_t *m)
         return 0;
     }
 
-    v = m->cmd;
+    /* 指令是「本工程正方向」的量：dir=-1 时必须翻成电机原生方向。
+     * 只翻角度反馈、不翻电流/电压指令，会让负 dir 的电机一给正指令就反着转。 */
+    v = m->cmd * m->dir;
 
     if (!isfinite(v))
     {
@@ -221,7 +224,7 @@ static int32_t dji_encode(const motor_t *m)
         v = -DJI_GM6020_VOL_V;
     }
     return clamp_i32(round_i32(v / DJI_GM6020_VOL_V * DJI_GM6020_VOL_RAW),
-                     -30000, 30000);
+                     -(int32_t)DJI_GM6020_VOL_RAW, (int32_t)DJI_GM6020_VOL_RAW);
 }
 
 /* ==========================================================================
@@ -291,8 +294,9 @@ static void dji_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32
     vel_rotor = (float)rpm * (DJI_2PI / 60.0f);
     m->state.vel_rad_s = m->dir * vel_rotor / m->gear_ratio;
 
-    /* 电流：按型号换算。不乘 dir —— 电流是电机自身的物理量，
-     * 方向翻转只影响轴的正方向，不改变电流的物理含义。 */
+    /* 电流：按型号换算后乘 dir，变成「本工程正方向上的有符号力矩电流」。
+     * 这样 dir=-1 时，正指令对应负的原始电流，负的原始电流反馈回来仍是正的
+     * state.current_a，与正指令一致。 */
     if (m->kind == MOTOR_KIND_M3508)
     {
         cur_a = (float)cur / DJI_M3508_CUR_FB_RAW * DJI_M3508_CUR_A;
@@ -305,7 +309,7 @@ static void dji_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32
     {
         cur_a = (float)cur / DJI_GM6020_CUR_RAW * DJI_GM6020_CUR_A;
     }
-    m->state.current_a = cur_a;
+    m->state.current_a = m->dir * cur_a;
 
     /* 扭矩需要 Kt 标定，DJI 反馈只给电流，本驱动不猜 */
     m->state.torque_nm = 0.0f;

@@ -12,6 +12,7 @@
 #include "test_common.h"
 
 #include <math.h>
+#include <string.h>
 
 #define GEAR_M3508   19.2032085561f
 #define TWO_PI_F     6.28318530718f
@@ -217,12 +218,28 @@ static void test_encode_gm6020_voltage(void)
     make_gm6020(&g, CANID_GM6020_YAW_SMALL_FB, 1.0f);
     CHECK(motor_dji_attach(&g));
 
-    CHECK(motor_set(&g, 12.0f));   /* 12V -> 15000 */
+    CHECK(motor_set(&g, 12.0f));   /* 12V -> 12000（±25000 ↔ ±25V，1 LSB=1mV） */
     CHECK(motor_dji_flush() == 1U);
 
     f = find_frame(CANID_DJI_VOLTAGE_1_4);
     CHECK(f != NULL);
-    CHECK(frame_s16(f, 0) == 15000);
+    CHECK(frame_s16(f, 0) == 12000);
+
+    /* 电压量程到 ±25000：motor_t 限位 24V -> 24000；绕过限位直接写 cmd=30V 也只到 25000 */
+    frames_clear();
+    CHECK(motor_set(&g, 30.0f));
+    CHECK(g.cmd == 24.0f);
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_VOLTAGE_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == 24000);
+
+    frames_clear();
+    g.cmd = 30.0f;
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_VOLTAGE_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == 25000);
 }
 
 static void test_flush_two_groups(void)
@@ -339,6 +356,64 @@ static void test_feedback_wraparound(void)
     }
 }
 
+static void test_encode_dir_flip(void)
+{
+    motor_t m;
+    const frame_t *f;
+
+    /* M3508 dir=-1：上层的正电流必须变成负的原始电流 */
+    motor_dji_reset();
+    motor_dji_set_tx(fake_tx);
+    frames_clear();
+
+    make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, -1.0f);
+    CHECK(motor_dji_attach(&m));
+
+    CHECK(motor_set(&m, 5.0f));
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_CURRENT_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == -4096);
+
+    frames_clear();
+    CHECK(motor_set(&m, 99.0f));        /* 限位先钳到 +20A -> 原始 -16384 */
+    CHECK(m.cmd == 20.0f);
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_CURRENT_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == -16384);
+
+    /* GM6020 dir=-1：+12V -> -12000，超限 100 -> 先钳 24V -> -24000 */
+    motor_dji_reset();
+    make_gm6020(&m, CANID_GM6020_YAW_SMALL_FB, -1.0f);
+    CHECK(motor_dji_attach(&m));
+    frames_clear();
+    CHECK(motor_set(&m, 12.0f));
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_VOLTAGE_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == -12000);
+
+    frames_clear();
+    CHECK(motor_set(&m, 100.0f));
+    CHECK(m.cmd == 24.0f);
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_VOLTAGE_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 0) == -24000);
+
+    /* M2006 dir=-1：+10A -> 槽位 2 的 -10000 */
+    motor_dji_reset();
+    make_m2006(&m, CANID_M2006_FEED_FB, -1.0f);
+    CHECK(motor_dji_attach(&m));
+    frames_clear();
+    CHECK(motor_set(&m, 10.0f));
+    CHECK(motor_dji_flush() == 1U);
+    f = find_frame(CANID_DJI_CURRENT_1_4);
+    CHECK(f != NULL);
+    CHECK(frame_s16(f, 2) == -10000);
+}
+
 static void test_feedback_dir_flip(void)
 {
     motor_t m;
@@ -347,13 +422,14 @@ static void test_feedback_dir_flip(void)
     motor_dji_reset();
     motor_dji_set_tx(fake_tx);
 
-    /* dir = -1：正转应表现为角度减小、速度变负 */
+    /* dir = -1：正转应表现为角度减小、速度变负、有符号电流也变负 */
     make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, -1.0f);
     CHECK(motor_dji_attach(&m));
 
     data[0] = 0; data[1] = 0x10;   /* 4096 */
     data[2] = 0x64; data[3] = 0;   /* rpm 100 */
-    data[4] = 0; data[5] = 0; data[6] = 30; data[7] = 0;
+    data[4] = 0; data[5] = 0x40;   /* 16384 -> 20A（原始方向） */
+    data[6] = 30; data[7] = 0;
     m.ops->on_feedback(&m, data, 8U, 0U);
 
     data[0] = 0x04; data[1] = 0x10;
@@ -364,7 +440,25 @@ static void test_feedback_dir_flip(void)
         CHECK(m.state.pos_rad < 0.0f);
         CHECK(fabsf(m.state.pos_rad + expect) < 1e-6f);
         CHECK(m.state.vel_rad_s < 0.0f);
+        CHECK(fabsf(m.state.current_a + 20.0f) < 1e-3f);
     }
+
+    /* 同样的原始电流，dir=+1 时 current_a 应为正 */
+    motor_dji_reset();
+    make_m3508(&m, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
+    CHECK(motor_dji_attach(&m));
+    m.ops->on_feedback(&m, data, 8U, 10U);
+    CHECK(fabsf(m.state.current_a - 20.0f) < 1e-3f);
+
+    /* GM6020 分支同样乘 dir：原始 16384 -> 3A */
+    motor_dji_reset();
+    make_gm6020(&m, CANID_GM6020_YAW_SMALL_FB, -1.0f);
+    CHECK(motor_dji_attach(&m));
+    (void)memset(data, 0, sizeof(data));
+    data[0] = 0; data[1] = 0x10;
+    data[4] = 0x00; data[5] = 0x40;   /* 16384 */
+    m.ops->on_feedback(&m, data, 8U, 0U);
+    CHECK(fabsf(m.state.current_a + 3.0f) < 1e-3f);
 }
 
 static void test_feedback_bad_frame(void)
@@ -499,5 +593,6 @@ int main(void)
     test_feedback_dir_flip();
     test_feedback_bad_frame();
     test_flush_without_tx();
+    test_encode_dir_flip();
     TEST_SUITE_REPORT("dji");
 }

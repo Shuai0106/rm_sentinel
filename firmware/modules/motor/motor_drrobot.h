@@ -99,8 +99,26 @@ void motor_drrobot_poll(uint32_t now_ms);
 
 /**
  * @brief 急停（系统控制指令 CMD_ID=0x08, order_num=0x06）
+ * @note  官方库：急停后电机进入 IDLE 待机 + ERROR_ESTOP_REQUESTED，
+ *        不再响应 set_angle/speed/torque，必须 clear_error 后 set_mode=2 才能恢复。
  */
 bool motor_drrobot_estop(motor_t *m);
+
+/**
+ * @brief 清除错误标志（系统指令 0x08 / order_num=0x04）
+ */
+bool motor_drrobot_clear_error(motor_t *m);
+
+/**
+ * @brief 写属性 AXIS_STATE(30003)=8，进入闭环控制模式
+ */
+bool motor_drrobot_set_closed_loop(motor_t *m);
+
+/**
+ * @brief 急停/错误后的恢复：clear_error -> AXIS_STATE=8
+ * @note  只恢复闭环，不发目标；调用后必须重新 motor_set()。
+ */
+bool motor_drrobot_recover(motor_t *m);
 
 #ifdef __cplusplus
 }

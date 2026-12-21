@@ -8,6 +8,17 @@ set(FW_VERSION "v0.1.0")
 set(FW_BOARD   "STM32F407IGHx")
 
 # -----------------------------------------------------------------------------
+#  S1 单电机验证选择器：0=关闭（默认，正式固件）；1..7=只登记并测试该电机
+#    1 big_yaw  2 fold  3 pitch  4 small_yaw  5 fric_l  6 fric_r  7 feed
+#  例：cmake -S . -B build/Debug -DRM_S1_TEST_MOTOR=2 && cmake --build build/Debug
+#  改回 0 后必须重新 configure + build，确认编译定义已消失。
+# -----------------------------------------------------------------------------
+set(RM_S1_TEST_MOTOR "0" CACHE STRING "S1 single-motor test: 0=off, 1..7=motor (see motor_config.h)")
+if(NOT RM_S1_TEST_MOTOR MATCHES "^[0-7]$")
+    message(FATAL_ERROR "RM_S1_TEST_MOTOR must be 0..7, got '${RM_S1_TEST_MOTOR}'")
+endif()
+
+# -----------------------------------------------------------------------------
 #  构建信息：把版本 + git hash 编进固件（准则 §9：现场可反查源码）
 #  禁止使用 __DATE__ / __TIME__，用 SOURCE_DATE_EPOCH 保证可复现
 # -----------------------------------------------------------------------------
@@ -127,12 +138,19 @@ set(FW_SOURCES
     modules/motor/motor_dm.c
     modules/motor/motor_drrobot.c
 
+    config/motor_config.c
+
     app/state_machine/sm_core.c
     app/state_machine/sm_sentry.c
 
     app/main_app.c
     app/diagnostics/fault.c
 )
+
+# S1 单电机测试通道只在选择器非 0 时编进固件（默认构建里完全没有它）
+if(NOT RM_S1_TEST_MOTOR STREQUAL "0")
+    list(APPEND FW_SOURCES app/modes/s1_motor_test.c)
+endif()
 
 add_library(fw OBJECT ${FW_SOURCES})
 
@@ -150,6 +168,10 @@ target_compile_definitions(fw PRIVATE
     USE_HAL_DRIVER
     STM32F407xx
 )
+
+if(NOT RM_S1_TEST_MOTOR STREQUAL "0")
+    target_compile_definitions(fw PRIVATE APP_S1_TEST_MOTOR=${RM_S1_TEST_MOTOR})
+endif()
 
 target_compile_options(fw PRIVATE -Wextra -Werror)
 

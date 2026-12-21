@@ -17,10 +17,18 @@
   * 依赖
   *   motor.h、can_tx.h。无 HAL、无 RTOS，可在 PC 上测试。
   *
-  * MIT 默认量程（DM-J4310-2EC V1.1）
-  *   P_MAX = 12.5 rad, V_MAX = 30 rad/s, T_MAX = 10 N·m
+  * MIT 量程（DM-J4310-2EC V1.1，2026-12-21 DMTool Read Param 实测）
+  *   P_MAX = 12.5664 rad, V_MAX = 30 rad/s, T_MAX = 10 N·m
   *   KP_MAX = 500, KD_MAX = 5
   *   如果上位机 Read Param 读到的值不同，改下面的宏，不要改算法。
+  *
+  * 反馈帧（DM-J4310-2EC V1.1 手册）
+  *   data[0] = (ERR << 4) | (CAN_ID 低 4 位)
+  *   data[1..2] = 位置 16 位; data[3] = 速度[11:4];
+  *   data[4] = 速度[3:0]<<4 | 力矩[11:8]; data[5] = 力矩[7:0];
+  *   data[6] = MOS 温度; data[7] = 线圈温度
+  *   ERR: 0=失能, 1=使能正常, 8=过压, 9=欠压, A=过流,
+  *        B=MOS 过温, C=线圈过温, D=通讯丢失, E=过载
   *
   * 重要约定
   *   - 达妙协议的位置/速度/力矩已经是**输出轴**物理量，
@@ -46,8 +54,8 @@ extern "C" {
 /** 最多管理多少个达妙电机 */
 #define MOTOR_DM_MAX    8U
 
-/* DM-J4310-2EC V1.1 的 MIT 量程（默认值） */
-#define DM4310_P_MAX_RAD    12.5f
+/* DM-J4310-2EC V1.1 的 MIT 量程。P_MAX 按电机实测 12.5664（不是资料默认 12.5） */
+#define DM4310_P_MAX_RAD    12.5664f
 #define DM4310_V_MAX_RAD_S  30.0f
 #define DM4310_T_MAX_NM     10.0f
 #define DM4310_KP_MAX       500.0f

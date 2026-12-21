@@ -111,6 +111,8 @@ static void dm_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32_
     float    pos;
     float    vel;
     float    torque;
+    uint8_t  status;
+    uint8_t  ctrl_id;
     uint8_t  temp_mos;
     uint8_t  temp_rotor;
     uint8_t  err;
@@ -123,14 +125,27 @@ static void dm_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32_
         return;
     }
 
-    /* 位置 16 位，速度 12 位，力矩 12 位，温度与错误码各 8 位 */
-    p_raw = (uint16_t)(((uint16_t)data[0] << 8) | (uint16_t)data[1]);
-    v_raw = (uint16_t)(((uint16_t)data[2] << 4) | ((uint16_t)data[3] >> 4));
-    t_raw = (uint16_t)((((uint16_t)data[3] & 0x0FU) << 8) | (uint16_t)data[4]);
+    /* DM-J4310-2EC V1.1 反馈帧（手册 Usage/Feedback Frame）：
+     *   data[0] = (ERR << 4) | (CAN_ID & 0x0F)
+     *   data[1..2] 位置 16 位；[3] 速度高 8 位；[4] 速度低 4 位 + 力矩高 4 位；
+     *   [5] 力矩低 8 位；[6] MOS 温度；[7] 线圈温度。
+     * 不是旧格式的 pos[0..1] / vel[2..3] / torque[3..4]：那会把 data[0] 的
+     * ERR/ID 当成位置高字节，读出的速度/力矩/温度全是错的（S1 实测抓到）。 */
+    status   = data[0];
+    ctrl_id  = (uint8_t)(status & 0x0FU);
+    err      = (uint8_t)(status >> 4);
+    p_raw    = (uint16_t)(((uint16_t)data[1] << 8) | (uint16_t)data[2]);
+    v_raw    = (uint16_t)(((uint16_t)data[3] << 4) | ((uint16_t)data[4] >> 4));
+    t_raw    = (uint16_t)((((uint16_t)data[4] & 0x0FU) << 8) | (uint16_t)data[5]);
+    temp_mos   = data[6];
+    temp_rotor = data[7];
 
-    temp_mos   = data[5];
-    temp_rotor = data[6];
-    err        = data[7];
+    /* 帧来自错误的电机说明参数或总线串扰，丢弃，别污染状态 */
+    if (ctrl_id != (uint8_t)(m->ctrl_id & 0x0FU))
+    {
+        m->state.rx_err++;
+        return;
+    }
 
     pos    = dm_u_to_f(p_raw, -DM4310_P_MAX_RAD, DM4310_P_MAX_RAD, 16U);
     vel    = dm_u_to_f(v_raw, -DM4310_V_MAX_RAD_S, DM4310_V_MAX_RAD_S, 12U);
@@ -146,6 +161,8 @@ static void dm_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32_
 
     /* 取 MOS 与转子温度里较高的一个，用于过热保护判断 */
     m->state.temp_c = (float)((temp_mos > temp_rotor) ? temp_mos : temp_rotor);
+    /* ERR 状态码：0=失能、1=使能正常、8=过压、9=欠压、A=过流、
+     * B=MOS 过温、C=线圈过温、D=通讯丢失、E=过载。 */
     m->state.error_code = err;
 
     /* 达妙反馈已经是输出轴绝对角度，不需要多圈累积 */

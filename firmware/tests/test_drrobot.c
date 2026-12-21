@@ -251,6 +251,60 @@ static void test_mode_off_sends_estop(void)
     CHECK(f->data[0] == 0x06U);
 }
 
+static void test_recover_after_estop(void)
+{
+    motor_t m;
+    const frame_t *f;
+
+    motor_drrobot_reset();
+    motor_drrobot_set_tx(fake_tx);
+    frames_clear();
+
+    make_dr(&m, 1.0f);
+    CHECK(motor_drrobot_attach(&m));
+
+    /* clear_error: 0x08 系统帧，u32 order_num=0x04 */
+    CHECK(motor_drrobot_clear_error(&m));
+    f = find_frame((uint16_t)(CANID_DR_PITCH_BASE | 0x08U));
+    CHECK(f != NULL);
+    CHECK(f->data[0] == 0x04U);
+    CHECK(f->data[1] == 0U);
+    CHECK(f->data[2] == 0U);
+    CHECK(f->data[3] == 0U);
+    CHECK(f->data[4] == 0U);
+
+    /* set_closed_loop: CMD 0x1F，地址 30003，类型 u32=3，值 8 */
+    frames_clear();
+    CHECK(motor_drrobot_set_closed_loop(&m));
+    f = find_frame((uint16_t)(CANID_DR_PITCH_BASE | 0x1FU));
+    CHECK(f != NULL);
+    CHECK(f->len == 8U);
+    CHECK(f->data[0] == 0x33U);   /* 30003 = 0x7533 */
+    CHECK(f->data[1] == 0x75U);
+    CHECK(f->data[2] == 0x03U);
+    CHECK(f->data[3] == 0x00U);
+    CHECK(f->data[4] == 0x08U);
+    CHECK(f->data[5] == 0x00U);
+    CHECK(f->data[6] == 0x00U);
+    CHECK(f->data[7] == 0x00U);
+
+    /* recover = clear_error 后紧跟 AXIS_STATE=8，顺序不能反 */
+    frames_clear();
+    CHECK(motor_drrobot_recover(&m));
+    CHECK(s_frame_n == 2);
+    CHECK(s_frames[0].id == (uint16_t)(CANID_DR_PITCH_BASE | 0x08U));
+    CHECK(s_frames[0].data[0] == 0x04U);
+    CHECK(s_frames[1].id == (uint16_t)(CANID_DR_PITCH_BASE | 0x1FU));
+    CHECK(s_frames[1].data[4] == 0x08U);
+
+    /* 未 attach 的对象必须拒绝 */
+    motor_t other;
+    make_dr(&other, 1.0f);
+    CHECK(!motor_drrobot_clear_error(&other));
+    CHECK(!motor_drrobot_set_closed_loop(&other));
+    CHECK(!motor_drrobot_recover(&other));
+}
+
 static void test_poll_and_feedback(void)
 {
     motor_t m;
@@ -449,6 +503,7 @@ int main(void)
     test_set_angle_dir_flip();
     test_flush_before_target_is_estop();
     test_mode_off_sends_estop();
+    test_recover_after_estop();
     test_poll_and_feedback();
     test_feedback_echo_addr();
     test_feedback_dir_flip();

@@ -13,9 +13,14 @@
 #define DR_CMD_SYSTEM               0x08U
 #define DR_CMD_SET_ANGLE_MODE0      0x19U
 #define DR_CMD_READ_PROPERTY        0x1EU
+#define DR_CMD_WRITE_PROPERTY       0x1FU
 
+#define DR_ORDER_CLEAR_ERROR        0x04U
 #define DR_ORDER_ESTOP              0x06U
+#define DR_ADDR_AXIS_STATE          30003U
+#define DR_AXIS_STATE_CLOSED_LOOP   8U
 #define DR_TYPE_FLOAT               0U
+#define DR_TYPE_U32                 3U
 
 #define DR_POLL_INTERVAL_MS         2U
 #define DR_POLL_TIMEOUT_MS          50U
@@ -135,7 +140,7 @@ static bool dr_send_set_angle(motor_t *m, float angle_deg)
                 data, 8U);
 }
 
-static bool dr_send_estop(motor_t *m)
+static bool dr_send_system_order(motor_t *m, uint8_t order_num)
 {
     uint8_t data[8];
 
@@ -146,8 +151,9 @@ static bool dr_send_estop(motor_t *m)
 
     (void)memset(data, 0, sizeof(data));
 
-    /* 系统控制指令：order_num = 0x06（急停），order_flag = 0 */
-    data[0] = DR_ORDER_ESTOP;
+    /* 系统控制指令：低 32 位为 order_num，其余为 0。
+     * 官方库 type_data={3,1,1} → u32 order_num + u16 0 + u16 0（小端）。 */
+    data[0] = order_num;
     data[1] = 0U;
     data[2] = 0U;
     data[3] = 0U;
@@ -159,6 +165,43 @@ static bool dr_send_estop(motor_t *m)
     return s_tx(m->can_bus,
                 (uint16_t)(m->ctrl_id | DR_CMD_SYSTEM),
                 data, 8U);
+}
+
+static bool dr_send_estop(motor_t *m)
+{
+    return dr_send_system_order(m, DR_ORDER_ESTOP);
+}
+
+/**
+ * @brief 写属性（CMD_ID=0x1F）：u16 地址 | u16 类型 | 32 位值（小端）
+ */
+static bool dr_send_write_u32(motor_t *m, uint16_t addr, uint32_t value)
+{
+    uint8_t data[8];
+
+    if ((m == NULL) || (s_tx == NULL))
+    {
+        return false;
+    }
+
+    (void)memset(data, 0, sizeof(data));
+    data[0] = (uint8_t)(addr & 0xFFU);
+    data[1] = (uint8_t)((addr >> 8) & 0xFFU);
+    data[2] = (uint8_t)(DR_TYPE_U32 & 0xFFU);
+    data[3] = 0U;
+    data[4] = (uint8_t)(value & 0xFFU);
+    data[5] = (uint8_t)((value >> 8) & 0xFFU);
+    data[6] = (uint8_t)((value >> 16) & 0xFFU);
+    data[7] = (uint8_t)((value >> 24) & 0xFFU);
+
+    return s_tx(m->can_bus,
+                (uint16_t)(m->ctrl_id | DR_CMD_WRITE_PROPERTY),
+                data, 8U);
+}
+
+static bool dr_send_set_closed_loop(motor_t *m)
+{
+    return dr_send_write_u32(m, DR_ADDR_AXIS_STATE, DR_AXIS_STATE_CLOSED_LOOP);
 }
 
 static bool dr_send_read(motor_t *m, uint16_t addr)
@@ -485,4 +528,50 @@ bool motor_drrobot_estop(motor_t *m)
     }
 
     return dr_send_estop(m);
+}
+
+/**
+ * @brief 清除错误标志（系统指令 order_num=0x04）。
+ * @note  官方库说明：急停/故障后电机进入 IDLE 待机并置 ERROR_ESTOP_REQUESTED，
+ *        不再响应 set_angle；必须先 clear_error，再 set_mode=2（闭环）。
+ */
+bool motor_drrobot_clear_error(motor_t *m)
+{
+    if ((m == NULL) || (m->ops != &DR_OPS))
+    {
+        return false;
+    }
+
+    return dr_send_system_order(m, DR_ORDER_CLEAR_ERROR);
+}
+
+/**
+ * @brief 写属性 AXIS_STATE(30003)=8（闭环控制模式）
+ */
+bool motor_drrobot_set_closed_loop(motor_t *m)
+{
+    if ((m == NULL) || (m->ops != &DR_OPS))
+    {
+        return false;
+    }
+
+    return dr_send_set_closed_loop(m);
+}
+
+/**
+ * @brief 急停/错误后的恢复序列：clear_error -> AXIS_STATE=8（闭环）
+ * @note  只清错误并回闭环，不下发任何位置/速度/力矩目标；调用后需重新发目标。
+ */
+bool motor_drrobot_recover(motor_t *m)
+{
+    if ((m == NULL) || (m->ops != &DR_OPS))
+    {
+        return false;
+    }
+
+    {
+        bool cleared = dr_send_system_order(m, DR_ORDER_CLEAR_ERROR);
+        bool mode_ok = dr_send_set_closed_loop(m);
+        return (cleared && mode_ok);
+    }
 }

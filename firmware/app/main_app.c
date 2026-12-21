@@ -17,7 +17,6 @@
 #include "motor_drrobot.h"
 #include "motor_mgr.h"
 #include "motor_config.h"
-#include "s1_motor_test.h"
 
 /* S0 临时调试：上板验证 CAN1/CAN2 收帧链路用。
  * 置 1 时打印每路出现的新 ID、每 2 s 的取帧计数/丢帧计数，以及 ESR 变化。
@@ -183,15 +182,9 @@ void app_init(void)
         motor_dm_set_tx(can_drv_tx);
         motor_drrobot_set_tx(can_drv_tx);
 
-#if (APP_S1_TEST_MOTOR != 0)
-        /* S1：只登记被测的那一个电机，其他电机不进驱动表，flush 不会给它们发帧 */
-        motor_count = motor_config_init_mask(1UL << (APP_S1_TEST_MOTOR - 1));
-        LOG_I("can: started (S1 single motor sel=%u)", (unsigned)APP_S1_TEST_MOTOR);
-#else
-        /* 正式配置：7 个电机全部登记（只登记/解析反馈，不调用 flush，不会出力） */
+        /* 7 个电机全部登记（只登记/解析反馈；这里不调用 flush，不会出力） */
         motor_count = motor_config_init_all();
         LOG_I("can: started");
-#endif
         LOG_I("motors: %u/%u", (unsigned)motor_count, (unsigned)MOTOR_CFG_COUNT);
         if (motor_count == 0U)
         {
@@ -207,10 +200,6 @@ void app_init(void)
     app_can_dbg_init();
 #endif
 
-#if (APP_S1_TEST_MOTOR != 0)
-    s1_test_init();
-#endif
-
 #if (APP_FAULT_SELFTEST == 1)
     app_fault_selftest();
 #endif
@@ -224,9 +213,6 @@ void app_run(void)
     while (can_drv_receive(&frame))
     {
         (void)motor_mgr_dispatch(frame.bus, frame.id, frame.data, frame.len, now_ms);
-#if (APP_S1_TEST_MOTOR != 0)
-        s1_test_on_frame(frame.bus, frame.id, frame.data, frame.len);
-#endif
 #if (APP_CAN_DEBUG == 1)
         app_can_dbg_on_frame(&frame);
 #endif
@@ -236,16 +222,8 @@ void app_run(void)
     app_can_dbg_tick(now_ms);
 #endif
 
-#if (APP_S1_TEST_MOTOR != 0)
-    s1_test_poll(now_ms);
-#endif
-
     motor_mgr_tick(now_ms);
 
     /* 大然参数轮询：内部会按 2 ms 间隔限速；没有登记电机时为空操作 */
     motor_drrobot_poll(now_ms);
-
-#if (APP_S1_TEST_MOTOR != 0)
-    s1_test_tick(now_ms);
-#endif
 }

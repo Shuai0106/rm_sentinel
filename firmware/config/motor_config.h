@@ -4,8 +4,8 @@
   * @brief   S1 电机配置表（总线 / ID / 模式 / 方向 / 限位 / 减速比）
   *
   * 这是 7 个电机配置的唯一出处。app 启动时调用 motor_config_init_all()
-  * 把全部电机挂到各厂商驱动并登记到 motor_mgr；S1 单电机测试用
-  * motor_config_init_mask() 只登记被测的那一个。
+  * 把全部电机挂到各厂商驱动并登记到 motor_mgr；只初始化其中一部分时
+  * 可以用 motor_config_init_mask()。
   *
   * 字段约定（与 motor.h 一致）
   *   - can_bus / ctrl_id / fb_id 全部来自 can_id_map.h，不在这里另写数字。
@@ -40,11 +40,11 @@
 extern "C" {
 #endif
 
-/** 配置表里的电机数量（也是 S1 单电机选择器的上界） */
+/** 配置表里的电机数量 */
 #define MOTOR_CFG_COUNT   7U
 
 /**
- * @brief 电机配置项编号（也是 S1 选择器 1..7 对应顺序）
+ * @brief 电机配置项编号
  */
 typedef enum
 {

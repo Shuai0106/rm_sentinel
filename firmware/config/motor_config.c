@@ -30,7 +30,8 @@
  *   FRIC_L +1 → 弹丸向外；FRIC_R -1 → 取反后正目标也是弹丸向外
  * （原 FRIC_R +1 会把弹丸往里面带。）
  *   FEED +1 → 送弹方向
- * 其余未实测的 DM4310 仍是初始 +1。改完重跑 test_motor_config。 */
+ *   FOLD（DM4310 放倒/支撑）+1 → 撑起云台
+ * 大 YAW（DM4310）未实测，仍是初始 +1。改完重跑 test_motor_config。 */
 static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
 {
     [MOTOR_CFG_BIG_YAW] =
@@ -56,7 +57,7 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .fb_id       = CANID_DM_FOLD_FB,
         .mode        = MOTOR_MODE_MIT,
         .gear_ratio  = 1.0f,
-        .dir         = 1.0f,
+        .dir         = 1.0f,   /* S1：正力矩 → 撑起云台 */
         .limit_min   = -DM4310_P_MAX_RAD,
         .limit_max   =  DM4310_P_MAX_RAD,
         .timeout_ms  = MOTOR_CFG_TIMEOUT_MS,

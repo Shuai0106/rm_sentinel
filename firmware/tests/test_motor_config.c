@@ -96,6 +96,7 @@ static void test_units_and_limits(void)
     c = motor_config_get(MOTOR_CFG_FOLD);
     CHECK(fabsf(c->gear_ratio - 1.0f) < 1e-6f);
     CHECK(fabsf(c->limit_max - DM4310_P_MAX_RAD) < 1e-6f);
+    CHECK(c->dir == 1.0f);            /* S1 实测：正力矩 → 撑起云台 */
 
     c = motor_config_get(MOTOR_CFG_PITCH);
     CHECK(fabsf(c->gear_ratio - 1.0f) < 1e-6f);

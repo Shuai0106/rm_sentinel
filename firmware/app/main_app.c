@@ -21,7 +21,7 @@
  * 置 1 时打印每路出现的新 ID、每 2 s 的取帧计数/丢帧计数，以及 ESR 变化。
  * 仅用于 S0 上板验证，不是正式功能；验证完置回 0。 */
 #ifndef APP_CAN_DEBUG
-#define APP_CAN_DEBUG           1
+#define APP_CAN_DEBUG           0
 #endif
 
 #if (APP_CAN_DEBUG == 1)

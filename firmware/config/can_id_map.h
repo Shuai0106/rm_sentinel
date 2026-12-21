@@ -81,10 +81,14 @@ extern "C" {
 #define CANID_DJI_CURRENT_1_4       0x200U
 /** M3508 电流控制帧：电机 ID 5~8（本工程不用，避免与 GM6020 电压帧冲突） */
 #define CANID_DJI_CURRENT_5_8       0x1FFU
-/** GM6020 电压控制帧：电机 ID 1~4 */
+/** GM6020 电压控制帧：电机 ID 1~4（0x1FF） */
 #define CANID_DJI_VOLTAGE_1_4       0x1FFU
-/** GM6020 电压控制帧：电机 ID 5~7 */
+/** GM6020 电压控制帧：电机 ID 5~7（0x2FF） */
 #define CANID_DJI_VOLTAGE_5_7       0x2FFU
+/** GM6020 电流控制帧：电机 ID 1~4（0x1FE；需 Assistant 打开电流环开关） */
+#define CANID_GM6020_CURRENT_1_4    0x1FEU
+/** GM6020 电流控制帧：电机 ID 5~7（0x2FE） */
+#define CANID_GM6020_CURRENT_5_7    0x2FEU
 
 /** 小 YAW：GM6020，电机 ID = 1 */
 #define CANID_GM6020_YAW_SMALL      1U

@@ -11,7 +11,8 @@
   *   - can_bus / ctrl_id / fb_id 全部来自 can_id_map.h，不在这里另写数字。
   *   - mode 是该电机的控制单位：
   *       DM4310  -> MIT      位置 rad，速度 rad/s，力矩 N·m
-  *       GM6020  -> VOLTAGE  电压 V
+  *       GM6020  -> CURRENT  电流 A（0x1FE，需 Assistant 打开电流环开关）
+  *                  VOLTAGE  电压 V（0x1FF，电流环关闭时）
   *       M3508   -> CURRENT  电流 A
   *       M2006   -> CURRENT  电流 A
   *       PD-01   -> POSITION 位置 rad（驱动内部转成协议的角度 °）

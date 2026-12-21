@@ -24,8 +24,12 @@
 /** 大然 PITCH 的软件位置钳位：S1 用保守的 ±π rad，机械软限位在 S2 标定 */
 #define MOTOR_CFG_PITCH_LIMIT  3.14159265f
 
-/* 方向 dir 的初始值统一为 +1（驱动器原生正向）。S1 上板逐台实测后，
- * 哪台需要取反只改这一列；改完重跑 test_motor_config。 */
+/* 方向 dir：S1 已用上板小指令实测并填好确认过的电机。
+ *   PITCH  +1 → 抬头（正目标使反馈位置增加）
+ *   SMALL_YAW +1 → 左前方
+ *   FRIC_L +1 → 弹丸向外；FRIC_R -1 → 取反后正目标也是弹丸向外
+ * （原 FRIC_R +1 会把弹丸往里面带。）
+ * 其余未实测的仍是初始 +1。改完重跑 test_motor_config。 */
 static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
 {
     [MOTOR_CFG_BIG_YAW] =
@@ -75,13 +79,16 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .name        = "small_yaw",
         .kind        = MOTOR_KIND_GM6020,
         .can_bus     = CAN_BUS_DJI,
-        .ctrl_id     = CANID_DJI_VOLTAGE_1_4,
+        /* S1 实测：本机 GM6020 电流环已开（橙灯常亮，忽略了 0x1FF 电压帧），
+         * 因此用 0x1FE 电流控制帧、±3A。若在 Assistant 关了电流环，改回
+         * CANID_DJI_VOLTAGE_1_4 / MOTOR_MODE_VOLTAGE / ±24V。 */
+        .ctrl_id     = CANID_GM6020_CURRENT_1_4,
         .fb_id       = CANID_GM6020_YAW_SMALL_FB,
-        .mode        = MOTOR_MODE_VOLTAGE,
+        .mode        = MOTOR_MODE_CURRENT,
         .gear_ratio  = 1.0f,
         .dir         = 1.0f,
-        .limit_min   = -24.0f,
-        .limit_max   =  24.0f,
+        .limit_min   = -3.0f,
+        .limit_max   =  3.0f,
         .timeout_ms  = MOTOR_CFG_TIMEOUT_MS,
     },
     [MOTOR_CFG_FRIC_L] =
@@ -93,7 +100,7 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .fb_id       = CANID_M3508_FRIC_L_FB,
         .mode        = MOTOR_MODE_CURRENT,
         .gear_ratio  = MOTOR_CFG_M3508_GEAR,
-        .dir         = 1.0f,
+        .dir         = 1.0f,   /* S1：正电流 → 弹丸向外的方向 */
         .limit_min   = -20.0f,
         .limit_max   =  20.0f,
         .timeout_ms  = MOTOR_CFG_TIMEOUT_MS,
@@ -107,7 +114,7 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .fb_id       = CANID_M3508_FRIC_R_FB,
         .mode        = MOTOR_MODE_CURRENT,
         .gear_ratio  = MOTOR_CFG_M3508_GEAR,
-        .dir         = 1.0f,
+        .dir         = -1.0f,  /* S1：原来 +1 会把弹丸往内带；取反后正目标向外 */
         .limit_min   = -20.0f,
         .limit_max   =  20.0f,
         .timeout_ms  = MOTOR_CFG_TIMEOUT_MS,

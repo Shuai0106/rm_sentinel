@@ -71,8 +71,8 @@ static void test_table(void)
     check_cfg(MOTOR_CFG_PITCH, "pitch", MOTOR_KIND_DR_PD01,
               CAN_BUS_DM_DR, CANID_DR_PITCH_BASE, CANID_DR_PITCH_FB, MOTOR_MODE_POSITION);
     check_cfg(MOTOR_CFG_SMALL_YAW, "small_yaw", MOTOR_KIND_GM6020,
-              CAN_BUS_DJI, CANID_DJI_VOLTAGE_1_4, CANID_GM6020_YAW_SMALL_FB,
-              MOTOR_MODE_VOLTAGE);
+              CAN_BUS_DJI, CANID_GM6020_CURRENT_1_4, CANID_GM6020_YAW_SMALL_FB,
+              MOTOR_MODE_CURRENT);
     check_cfg(MOTOR_CFG_FRIC_L, "fric_l", MOTOR_KIND_M3508,
               CAN_BUS_DJI, CANID_DJI_CURRENT_1_4, CANID_M3508_FRIC_L_FB,
               MOTOR_MODE_CURRENT);
@@ -100,19 +100,26 @@ static void test_units_and_limits(void)
     c = motor_config_get(MOTOR_CFG_PITCH);
     CHECK(fabsf(c->gear_ratio - 1.0f) < 1e-6f);
     CHECK(fabsf(c->limit_max - 3.14159265f) < 1e-6f);
+    CHECK(c->dir == 1.0f);            /* S1 实测：正 → 抬头 */
 
     c = motor_config_get(MOTOR_CFG_SMALL_YAW);
     CHECK(fabsf(c->gear_ratio - 1.0f) < 1e-6f);
-    CHECK(fabsf(c->limit_max - 24.0f) < 1e-6f);
-    CHECK(fabsf(c->limit_min + 24.0f) < 1e-6f);
+    /* 电流环已开（S1 实测橙灯）：0x1FE 电流控制，±3A */
+    CHECK(c->ctrl_id == CANID_GM6020_CURRENT_1_4);
+    CHECK(c->mode == MOTOR_MODE_CURRENT);
+    CHECK(fabsf(c->limit_max - 3.0f) < 1e-6f);
+    CHECK(fabsf(c->limit_min + 3.0f) < 1e-6f);
+    CHECK(c->dir == 1.0f);            /* S1 实测：正 → 左前方 */
 
     c = motor_config_get(MOTOR_CFG_FRIC_L);
     CHECK(fabsf(c->gear_ratio - (3591.0f / 187.0f)) < 1e-3f);
     CHECK(fabsf(c->limit_max - 20.0f) < 1e-6f);
     CHECK(fabsf(c->limit_min + 20.0f) < 1e-6f);
+    CHECK(c->dir == 1.0f);            /* S1 实测：正 → 弹丸向外 */
 
     c = motor_config_get(MOTOR_CFG_FRIC_R);
     CHECK(fabsf(c->gear_ratio - (3591.0f / 187.0f)) < 1e-3f);
+    CHECK(c->dir == -1.0f);           /* S1 实测：原来 +1 往内带，取反后正 → 向外 */
 
     c = motor_config_get(MOTOR_CFG_FEED);
     CHECK(fabsf(c->gear_ratio - 36.0f) < 1e-6f);

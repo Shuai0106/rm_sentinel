@@ -40,7 +40,8 @@
 #define DJI_GM6020_VOL_RAW  25000.0f
 #define DJI_GM6020_VOL_V    25.0f
 
-/** GM6020 反馈实际转矩电流：±16384 <-> ±3A ★（与官方电流给定满量程一致） */
+/** GM6020 电流控制/反馈实际转矩电流：±16384 <-> ±3A ★
+ *  电流控制帧 0x1FE 仅在 Assistant 打开电流环开关后有效（橙灯常亮时就是该模式）。 */
 #define DJI_GM6020_CUR_RAW  16384.0f
 #define DJI_GM6020_CUR_A    3.0f
 
@@ -77,9 +78,10 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
     return v;
 }
 
-static uint16_t rd_u16_le(const uint8_t *p)
+/* DJI 电机/电调 CAN 帧是大端序：高字节在前（官方手册 DATA[0]=高 8 位）。 */
+static uint16_t rd_u16_be(const uint8_t *p)
 {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
 }
 
 /**
@@ -149,8 +151,21 @@ static uint16_t dji_expected_ctrl_id(const motor_t *m)
         return (id <= 4U) ? 0x200U : 0x1FFU;
     }
 
-    /* GM6020：1~4 -> 0x1FF 电压；5~7 -> 0x2FF 电压 */
-    return (id <= 4U) ? 0x1FFU : 0x2FFU;
+    /* GM6020：电压 0x1FF/0x2FF；电流环打开后的电流模式 0x1FE/0x2FE */
+    if (m->kind == MOTOR_KIND_GM6020)
+    {
+        if (m->mode == MOTOR_MODE_CURRENT)
+        {
+            return (id <= 4U) ? 0x1FEU : 0x2FEU;
+        }
+        if (m->mode == MOTOR_MODE_VOLTAGE)
+        {
+            return (id <= 4U) ? 0x1FFU : 0x2FFU;
+        }
+        return 0xFFFFU;
+    }
+
+    return 0xFFFFU;
 }
 
 /* ==========================================================================
@@ -210,7 +225,21 @@ static int32_t dji_encode(const motor_t *m)
                          (int32_t)-cur_raw, (int32_t)cur_raw);
     }
 
-    /* GM6020 */
+    /* GM6020：0x1FF 电压（V）；0x1FE 电流（A，Assistant 电流环开关打开时） */
+    if (m->mode == MOTOR_MODE_CURRENT)
+    {
+        if (v > DJI_GM6020_CUR_A)
+        {
+            v = DJI_GM6020_CUR_A;
+        }
+        if (v < -DJI_GM6020_CUR_A)
+        {
+            v = -DJI_GM6020_CUR_A;
+        }
+        return clamp_i32(round_i32(v / DJI_GM6020_CUR_A * DJI_GM6020_CUR_RAW),
+                         -(int32_t)DJI_GM6020_CUR_RAW, (int32_t)DJI_GM6020_CUR_RAW);
+    }
+
     if (m->mode != MOTOR_MODE_VOLTAGE)
     {
         return 0;
@@ -277,9 +306,9 @@ static void dji_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32
         return;
     }
 
-    raw = rd_u16_le(&data[0]);
-    rpm = (int16_t)rd_u16_le(&data[2]);
-    cur = (int16_t)rd_u16_le(&data[4]);
+    raw = rd_u16_be(&data[0]);
+    rpm = (int16_t)rd_u16_be(&data[2]);
+    cur = (int16_t)rd_u16_be(&data[4]);
 
     if (raw > (DJI_ENC_RANGE - 1))
     {
@@ -473,8 +502,9 @@ uint8_t motor_dji_flush(void)
 
             raw = dji_encode(m);
 
-            buf[slot * 2U]      = (uint8_t)(raw & 0xFF);
-            buf[(slot * 2U) + 1U] = (uint8_t)((raw >> 8) & 0xFF);
+            /* 大端序：高字节在前（手册 DATA[0]=高 8 位，DATA[1]=低 8 位） */
+            buf[slot * 2U]      = (uint8_t)((raw >> 8) & 0xFF);
+            buf[(slot * 2U) + 1U] = (uint8_t)(raw & 0xFF);
 
             handled[j] = 1U;
         }

@@ -125,6 +125,7 @@ static void test_units_and_limits(void)
     CHECK(fabsf(c->gear_ratio - 36.0f) < 1e-6f);
     CHECK(fabsf(c->limit_max - 10.0f) < 1e-6f);
     CHECK(fabsf(c->limit_min + 10.0f) < 1e-6f);
+    CHECK(c->dir == 1.0f);            /* S1 实测：正 → 送弹方向 */
 }
 
 static void test_feedback_ids_unique(void)

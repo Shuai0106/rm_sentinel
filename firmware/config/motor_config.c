@@ -29,7 +29,8 @@
  *   SMALL_YAW +1 → 左前方
  *   FRIC_L +1 → 弹丸向外；FRIC_R -1 → 取反后正目标也是弹丸向外
  * （原 FRIC_R +1 会把弹丸往里面带。）
- * 其余未实测的仍是初始 +1。改完重跑 test_motor_config。 */
+ *   FEED +1 → 送弹方向
+ * 其余未实测的 DM4310 仍是初始 +1。改完重跑 test_motor_config。 */
 static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
 {
     [MOTOR_CFG_BIG_YAW] =
@@ -128,7 +129,7 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .fb_id       = CANID_M2006_FEED_FB,
         .mode        = MOTOR_MODE_CURRENT,
         .gear_ratio  = MOTOR_CFG_M2006_GEAR,
-        .dir         = 1.0f,
+        .dir         = 1.0f,   /* S1：正电流 → 送弹方向 */
         .limit_min   = -10.0f,
         .limit_max   =  10.0f,
         .timeout_ms  = MOTOR_CFG_TIMEOUT_MS,

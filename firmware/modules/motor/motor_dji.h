@@ -81,6 +81,17 @@ bool motor_dji_attach(motor_t *m);
 uint8_t motor_dji_flush(void);
 
 /**
+ * @brief 只给指定集合里的电机构建/发送控制帧
+ * @param motors 电机指针数组（顺序任意，未纳管的指针会被跳过）
+ * @param count  数组长度（1~MOTOR_DJI_MAX）
+ * @return 实际发出的 CAN 帧数
+ * @note  S3 只传 fric_l / fric_r / feed：只发 0x200 一帧，不会顺带驱动
+ *        GM6020 小 YAW（0x1FE / 0x1FF）。原 motor_dji_flush() 行为不变。
+ *        同一 (总线, 控制帧) 内未选中的槽位填 0。
+ */
+uint8_t motor_dji_flush_selected(const motor_t *const *motors, uint8_t count);
+
+/**
  * @brief 已纳管的电机数量
  */
 uint16_t motor_dji_count(void);

@@ -448,45 +448,64 @@ bool motor_dji_attach(motor_t *m)
     return true;
 }
 
-uint8_t motor_dji_flush(void)
+static bool dji_is_attached(const motor_t *m)
+{
+    uint16_t i;
+
+    for (i = 0U; i < s_count; i++)
+    {
+        if (s_motors[i] == m)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 给 list[0..count) 里的电机构建并发送控制帧
+ * @note  只把已纳管且出现在 list 中的电机写入对应槽位，其余槽位为 0。
+ */
+static uint8_t dji_flush_list(const motor_t *const *list, uint8_t count)
 {
     uint8_t  handled[MOTOR_DJI_MAX];
-    uint16_t i;
-    uint16_t j;
+    uint8_t  i;
+    uint8_t  j;
     uint8_t  sent = 0U;
 
-    if (s_tx == NULL)
+    if ((list == NULL) || (count == 0U) || (count > MOTOR_DJI_MAX) || (s_tx == NULL))
     {
         return 0U;
     }
 
     (void)memset(handled, 0, sizeof(handled));
 
-    for (i = 0U; i < s_count; i++)
+    for (i = 0U; i < count; i++)
     {
         uint8_t  buf[8];
         uint8_t  bus;
         uint16_t ctrl;
-        motor_t *head;
+        const motor_t *head;
 
-        if (handled[i] != 0U)
+        if ((handled[i] != 0U) || (list[i] == NULL) || (!dji_is_attached(list[i])))
         {
             continue;
         }
 
-        head = s_motors[i];
+        head = list[i];
         bus  = head->can_bus;
         ctrl = head->ctrl_id;
 
         (void)memset(buf, 0, sizeof(buf));
 
-        for (j = i; j < s_count; j++)
+        for (j = i; j < count; j++)
         {
-            motor_t *m = s_motors[j];
+            const motor_t *m = list[j];
             uint8_t  slot;
             int32_t  raw;
 
-            if ((handled[j] != 0U) ||
+            if ((handled[j] != 0U) || (m == NULL) ||
+                (!dji_is_attached(m)) ||
                 (m->can_bus != bus) ||
                 (m->ctrl_id != ctrl))
             {
@@ -516,4 +535,22 @@ uint8_t motor_dji_flush(void)
     }
 
     return sent;
+}
+
+uint8_t motor_dji_flush(void)
+{
+    const motor_t *list[MOTOR_DJI_MAX];
+    uint16_t i;
+
+    for (i = 0U; i < s_count; i++)
+    {
+        list[i] = s_motors[i];
+    }
+
+    return dji_flush_list(list, (uint8_t)s_count);
+}
+
+uint8_t motor_dji_flush_selected(const motor_t *const *motors, uint8_t count)
+{
+    return dji_flush_list(motors, count);
 }

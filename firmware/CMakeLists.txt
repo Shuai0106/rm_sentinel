@@ -121,6 +121,8 @@ set(FW_SOURCES
     modules/gimbal/dual_yaw.c
     modules/gimbal/ballistics.c
 
+    modules/shoot/shoot.c
+
     modules/motor/motor.c
     modules/motor/motor_mgr.c
     modules/motor/motor_dji.c

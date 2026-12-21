@@ -6,6 +6,10 @@
   */
 #include "main_app.h"
 
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
 #include "board.h"
 #include "build_info.h"
 #include "can_drv.h"
@@ -17,6 +21,8 @@
 #include "motor_drrobot.h"
 #include "motor_mgr.h"
 #include "motor_config.h"
+#include "shoot.h"
+#include "uart_drv.h"
 
 /* S0 临时调试：上板验证 CAN1/CAN2 收帧链路用。
  * 置 1 时打印每路出现的新 ID、每 2 s 的取帧计数/丢帧计数，以及 ESR 变化。
@@ -160,6 +166,585 @@ static void app_can_dbg_tick(uint32_t now_ms)
 }
 #endif /* APP_CAN_DEBUG */
 
+/* ==========================================================================
+ *  S3 发射链最小安全闸门 + 1 kHz 控制节拍
+ *
+ *  只作用于三个电机：fric_l / fric_r / feed。
+ *  - 上电 DISARMED：每 1 ms 向这三个电机明确下发 0 电流。
+ *  - 串口 arm 才进入 ARMED；arm 前要求三个电机都有反馈且在线、温度正常。
+ *  - ARMED 中任一路掉线 / 过温 / 控制拍迟到 / 数据非法 -> TRIPPED（锁存），
+ *    当拍电流清零，必须 clear 再 arm。
+ *  - 只发 0x200 一帧（三个槽位），不驱动小 YAW。
+ * ========================================================================== */
+
+#define CTRL_MAX_GAP_MS         1U      /**< 相邻控制拍间隔 >1 ms 判迟到 */
+#define SHOOT_TEMP_LIMIT_C      80.0f   /**< 过温保护阈值 */
+#define SHOOT_MOTOR_COUNT       3U
+#define CMD_LINE_MAX            40U
+
+#define TRIP_USER     (1UL << 0)   /**< 串口 estop */
+#define TRIP_OFFLINE  (1UL << 1)   /**< 从未收到反馈 / 反馈超时 */
+#define TRIP_TEMP     (1UL << 2)   /**< 温度达到阈值 */
+#define TRIP_LATE     (1UL << 3)   /**< 控制拍间隔 > 1 ms */
+#define TRIP_DATA     (1UL << 4)   /**< 数据非法 / 未绑定 / PID 故障 */
+#define TRIP_APPLY    (1UL << 5)   /**< motor_set 拒绝指令 */
+
+typedef enum
+{
+    SAFETY_DISARMED = 0,
+    SAFETY_ARMED    = 1,
+    SAFETY_TRIPPED  = 2,
+} app_safety_state_t;
+
+/* 故意不用 static：串口 stat 能看，SWD 也能按符号名直接读 */
+volatile uint32_t g_ctrl_ticks    = 0U;   /**< 1 kHz 控制拍计数 */
+volatile uint32_t g_safety_state  = SAFETY_DISARMED;
+volatile uint32_t g_trip_reasons  = 0U;
+shoot_t           g_shoot;
+
+static motor_t *s_shoot_motors[SHOOT_MOTOR_COUNT];
+static uint32_t s_ctrl_last_ms = 0U;
+static bool     s_ctrl_have_last = false;
+
+static char    s_cmd_line[CMD_LINE_MAX];
+static uint8_t s_cmd_len = 0U;
+static bool    s_cmd_overflow = false;
+
+static const char *safety_state_str(uint32_t state)
+{
+    switch (state)
+    {
+    case SAFETY_DISARMED: return "DISARMED";
+    case SAFETY_ARMED:    return "ARMED";
+    case SAFETY_TRIPPED:  return "TRIPPED";
+    default:              return "?";
+    }
+}
+
+static long to_milli(float v)
+{
+    if (!isfinite(v))
+    {
+        return 0;
+    }
+    return (long)((v >= 0.0f) ? (v * 1000.0f + 0.5f) : (v * 1000.0f - 0.5f));
+}
+
+/** 把三个 S3 电机的指令写 0（motor_set 失败也忽略，下一拍继续写） */
+static void shoot_zero_apply(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < SHOOT_MOTOR_COUNT; i++)
+    {
+        if (s_shoot_motors[i] != NULL)
+        {
+            (void)motor_set(s_shoot_motors[i], 0.0f);
+        }
+    }
+}
+
+/**
+ * @brief 三个 S3 电机的健康检查
+ * @return 触发位（TRIP_*）；0 表示健康
+ */
+static uint32_t shoot_health_reasons(void)
+{
+    uint32_t r = 0U;
+    uint8_t  i;
+
+    for (i = 0U; i < SHOOT_MOTOR_COUNT; i++)
+    {
+        const motor_t *m = s_shoot_motors[i];
+
+        if ((m == NULL) || (m->ops == NULL))
+        {
+            r |= TRIP_DATA;
+            continue;
+        }
+        if ((!m->state.primed) || (!m->state.online))
+        {
+            r |= TRIP_OFFLINE;
+        }
+        if ((!isfinite(m->state.pos_rad)) || (!isfinite(m->state.vel_rad_s)) ||
+            (!isfinite(m->state.torque_nm)) || (!isfinite(m->state.current_a)) ||
+            (!isfinite(m->state.temp_c)))
+        {
+            r |= TRIP_DATA;
+        }
+        /* M2006（C610）反馈没有温度字段，驱动固定填 0：不参与过温判断 */
+        if ((m->kind != MOTOR_KIND_M2006) && (m->state.temp_c >= SHOOT_TEMP_LIMIT_C))
+        {
+            r |= TRIP_TEMP;
+        }
+    }
+
+    return r;
+}
+
+/**
+ * @brief 安全跳闸：仅在 ARMED 时生效；锁存原因、清控制器、立即写 0 指令
+ */
+static void safety_trip(uint32_t reasons)
+{
+    if (reasons == 0U)
+    {
+        return;
+    }
+
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        g_trip_reasons = reasons;
+        g_safety_state = SAFETY_TRIPPED;
+        shoot_reset(&g_shoot);
+        shoot_zero_apply();
+        LOG_E("safety: TRIP reasons=0x%lX -> zero, need clear+arm",
+              (unsigned long)reasons);
+    }
+    else if (g_safety_state == SAFETY_TRIPPED)
+    {
+        g_trip_reasons |= reasons;
+    }
+    /* DISARMED 时忽略：上电初期电机还没反馈是正常的，不锁存 */
+}
+
+/**
+ * @brief 1 kHz 控制拍：安全检查 -> 计算 -> 限幅下发 -> 发 0x200 一帧
+ */
+static void control_step(bool late)
+{
+    const motor_t *sel[SHOOT_MOTOR_COUNT];
+    uint8_t        i;
+
+    g_ctrl_ticks++;
+
+    if (late && (g_safety_state == SAFETY_ARMED))
+    {
+        safety_trip(TRIP_LATE);
+    }
+
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        uint32_t r = shoot_health_reasons();
+
+        if (r != 0U)
+        {
+            safety_trip(r);
+        }
+        else if (!shoot_update(&g_shoot))
+        {
+            safety_trip(TRIP_DATA);
+        }
+        else
+        {
+            bool ok;
+
+            ok  = motor_set(s_shoot_motors[0], g_shoot.out_fric_l_a);
+            ok  = motor_set(s_shoot_motors[1], g_shoot.out_fric_r_a) && ok;
+            ok  = motor_set(s_shoot_motors[2], g_shoot.out_feed_a)   && ok;
+
+            if (!ok)
+            {
+                safety_trip(TRIP_APPLY);
+            }
+        }
+    }
+
+    if (g_safety_state != SAFETY_ARMED)
+    {
+        /* DISARMED / TRIPPED：每个 1 kHz 拍明确下发 0 电流 */
+        shoot_zero_apply();
+    }
+
+    for (i = 0U; i < SHOOT_MOTOR_COUNT; i++)
+    {
+        sel[i] = s_shoot_motors[i];
+    }
+    (void)motor_dji_flush_selected(sel, SHOOT_MOTOR_COUNT);
+}
+
+static bool ctrl_recent(uint32_t now_ms)
+{
+    return s_ctrl_have_last && ((uint32_t)(now_ms - s_ctrl_last_ms) <= CTRL_MAX_GAP_MS);
+}
+
+/* ------------------------------ 串口命令处理 ------------------------------ */
+
+static void cmd_arm(uint32_t now_ms)
+{
+    uint32_t r;
+
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        LOG_I("arm: already armed");
+        return;
+    }
+    if (g_safety_state == SAFETY_TRIPPED)
+    {
+        LOG_W("arm: tripped (0x%lX), send clear first", (unsigned long)g_trip_reasons);
+        return;
+    }
+
+    r = shoot_health_reasons();
+    if (!ctrl_recent(now_ms))
+    {
+        r |= TRIP_LATE;
+    }
+    if (r != 0U)
+    {
+        LOG_W("arm: refused reasons=0x%lX (3 motors online, temp<%luC)",
+              (unsigned long)r, (unsigned long)SHOOT_TEMP_LIMIT_C);
+        return;
+    }
+
+    shoot_reset(&g_shoot);
+    g_trip_reasons = 0U;
+    g_safety_state = SAFETY_ARMED;
+    LOG_I("safety: ARMED, targets 0");
+}
+
+static void cmd_disarm(void)
+{
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        g_safety_state = SAFETY_DISARMED;
+        shoot_reset(&g_shoot);
+        shoot_zero_apply();
+        LOG_I("safety: DISARMED");
+    }
+    else if (g_safety_state == SAFETY_TRIPPED)
+    {
+        LOG_W("disarm: tripped latched (0x%lX), send clear", (unsigned long)g_trip_reasons);
+    }
+    else
+    {
+        LOG_I("disarm: already disarmed");
+    }
+}
+
+static void cmd_clear(void)
+{
+    uint32_t r;
+
+    if (g_safety_state != SAFETY_TRIPPED)
+    {
+        LOG_W("clear: not tripped");
+        return;
+    }
+
+    r = shoot_health_reasons();
+    if (r != 0U)
+    {
+        LOG_W("clear: still unhealthy 0x%lX", (unsigned long)r);
+        return;
+    }
+
+    g_trip_reasons = 0U;
+    g_safety_state = SAFETY_DISARMED;
+    shoot_reset(&g_shoot);
+    LOG_I("safety: CLEARED -> DISARMED (send arm to enable)");
+}
+
+static void cmd_estop(void)
+{
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        safety_trip(TRIP_USER);
+    }
+    else
+    {
+        LOG_I("estop: %s, nothing armed", safety_state_str(g_safety_state));
+    }
+}
+
+static float motor_vel_or_zero(uint8_t i)
+{
+    return (s_shoot_motors[i] != NULL) ? s_shoot_motors[i]->state.vel_rad_s : 0.0f;
+}
+
+static float motor_temp_or_zero(uint8_t i)
+{
+    return (s_shoot_motors[i] != NULL) ? s_shoot_motors[i]->state.temp_c : 0.0f;
+}
+
+static void cmd_stat(void)
+{
+    LOG_I("stat: %s reasons=0x%lX ticks=%lu",
+          safety_state_str(g_safety_state),
+          (unsigned long)g_trip_reasons,
+          (unsigned long)g_ctrl_ticks);
+    LOG_I("stat: fric tgt=%ld/%ld vel=%ld/%ld out=%ld/%ld mrad/s,mA",
+          to_milli(g_shoot.fric_target_rad_s), to_milli(g_shoot.fric_ramp_rad_s),
+          to_milli(motor_vel_or_zero(0U)), to_milli(motor_vel_or_zero(1U)),
+          to_milli(g_shoot.out_fric_l_a), to_milli(g_shoot.out_fric_r_a));
+    LOG_I("stat: temp=%lu/%lu/%lu C fire=%u ready=%u feeding=%u",
+          (unsigned long)(motor_temp_or_zero(0U) + 0.5f),
+          (unsigned long)(motor_temp_or_zero(1U) + 0.5f),
+          (unsigned long)(motor_temp_or_zero(2U) + 0.5f),
+          (unsigned)g_shoot.fire_request,
+          (unsigned)shoot_fric_ready(&g_shoot),
+          (unsigned)g_shoot.feeding);
+    LOG_I("stat: feed tgt=%ld vel=%ld out=%ld mrad/s,mA",
+          to_milli(g_shoot.feed_target_rad_s),
+          to_milli(motor_vel_or_zero(2U)),
+          to_milli(g_shoot.out_feed_a));
+}
+
+static char *skip_ws(char *p)
+{
+    while ((*p == ' ') || (*p == '\t'))
+    {
+        p++;
+    }
+    return p;
+}
+
+static void trim_tail(char *p)
+{
+    size_t n = strlen(p);
+
+    while ((n > 0U) && ((p[n - 1U] == ' ') || (p[n - 1U] == '\t')))
+    {
+        p[n - 1U] = '\0';
+        n--;
+    }
+}
+
+static void lower_str(char *p)
+{
+    for (; *p != '\0'; p++)
+    {
+        if ((*p >= 'A') && (*p <= 'Z'))
+        {
+            *p = (char)(*p - 'A' + 'a');
+        }
+    }
+}
+
+/** 解析非负十进制小数（不带符号/指数），必须整个 token 都合法 */
+static bool parse_nonneg_float(const char *s, float *out)
+{
+    float v = 0.0f;
+    float scale = 0.1f;
+    bool  any = false;
+
+    if ((s == NULL) || (out == NULL))
+    {
+        return false;
+    }
+
+    s = skip_ws((char *)s);
+    while ((*s >= '0') && (*s <= '9'))
+    {
+        v = v * 10.0f + (float)(*s - '0');
+        any = true;
+        s++;
+    }
+    if (*s == '.')
+    {
+        s++;
+        while ((*s >= '0') && (*s <= '9'))
+        {
+            v += (float)(*s - '0') * scale;
+            scale *= 0.1f;
+            any = true;
+            s++;
+        }
+    }
+    s = skip_ws((char *)s);
+
+    if ((*s != '\0') || (!any) || (!isfinite(v)))
+    {
+        return false;
+    }
+
+    *out = v;
+    return true;
+}
+
+static void cmd_set_fric(const char *arg)
+{
+    float v;
+
+    if (g_safety_state != SAFETY_ARMED)
+    {
+        LOG_W("f: refused, send arm first");
+        return;
+    }
+    if ((arg == NULL) || (!parse_nonneg_float(arg, &v)) ||
+        (!shoot_set_fric_target(&g_shoot, v)))
+    {
+        LOG_W("f: need 0..%lu mrad/s",
+              (unsigned long)(SHOOT_FRIC_VEL_MAX_RAD_S * 1000.0f));
+        return;
+    }
+    LOG_I("f: target %ld mrad/s", to_milli(v));
+}
+
+static void cmd_set_feed(const char *arg)
+{
+    float v;
+
+    if (g_safety_state != SAFETY_ARMED)
+    {
+        LOG_W("t: refused, send arm first");
+        return;
+    }
+    if ((arg == NULL) || (!parse_nonneg_float(arg, &v)) ||
+        (!shoot_set_feed_target(&g_shoot, v)))
+    {
+        LOG_W("t: need 0..%lu mrad/s",
+              (unsigned long)(SHOOT_FEED_VEL_MAX_RAD_S * 1000.0f));
+        return;
+    }
+    LOG_I("t: target %ld mrad/s", to_milli(v));
+}
+
+static void cmd_set_fire(const char *arg)
+{
+    if (arg == NULL)
+    {
+        LOG_W("fire: on|off");
+        return;
+    }
+
+    if ((strcmp(arg, "on") == 0) || (strcmp(arg, "1") == 0))
+    {
+        if (g_safety_state != SAFETY_ARMED)
+        {
+            LOG_W("fire: refused, send arm first");
+            return;
+        }
+        shoot_set_fire(&g_shoot, true);
+        LOG_I("fire: ON (feeds when both wheels ready)");
+    }
+    else if ((strcmp(arg, "off") == 0) || (strcmp(arg, "0") == 0))
+    {
+        shoot_set_fire(&g_shoot, false);
+        LOG_I("fire: OFF");
+    }
+    else
+    {
+        LOG_W("fire: on|off");
+    }
+}
+
+static void app_cmd_exec(char *line, uint32_t now_ms)
+{
+    char *p;
+    char *cmd;
+    char *arg = NULL;
+
+    p = skip_ws(line);
+    trim_tail(p);
+    if (*p == '\0')
+    {
+        return;
+    }
+
+    cmd = p;
+    while ((*p != '\0') && (*p != ' ') && (*p != '\t'))
+    {
+        p++;
+    }
+    if (*p != '\0')
+    {
+        *p = '\0';
+        arg = skip_ws(p + 1);
+        trim_tail(arg);
+        lower_str(arg);
+    }
+    lower_str(cmd);
+
+    if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
+    {
+        LOG_I("cmd: arm|disarm|clear|estop|f <rad/s>|t <rad/s>|fire on|off|stat");
+    }
+    else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
+    {
+        cmd_stat();
+    }
+    else if (strcmp(cmd, "arm") == 0)
+    {
+        cmd_arm(now_ms);
+    }
+    else if ((strcmp(cmd, "disarm") == 0) || (strcmp(cmd, "stop") == 0))
+    {
+        cmd_disarm();
+    }
+    else if (strcmp(cmd, "clear") == 0)
+    {
+        cmd_clear();
+    }
+    else if (strcmp(cmd, "estop") == 0)
+    {
+        cmd_estop();
+    }
+    else if ((strcmp(cmd, "f") == 0) || (strcmp(cmd, "fric") == 0))
+    {
+        cmd_set_fric(arg);
+    }
+    else if ((strcmp(cmd, "t") == 0) || (strcmp(cmd, "feed") == 0))
+    {
+        cmd_set_feed(arg);
+    }
+    else if (strcmp(cmd, "fire") == 0)
+    {
+        cmd_set_fire(arg);
+    }
+    else
+    {
+        LOG_W("cmd: unknown '%s' (try help)", cmd);
+    }
+}
+
+/** 轮询串口收到的字节，按行执行命令（非阻塞） */
+static void app_cmd_poll(uint32_t now_ms)
+{
+    uint8_t ch;
+
+    while (uart_debug_read_byte(&ch))
+    {
+        if ((ch == '\r') || (ch == '\n'))
+        {
+            if (s_cmd_overflow)
+            {
+                s_cmd_overflow = false;
+                s_cmd_len = 0U;
+                LOG_W("cmd: line too long");
+                continue;
+            }
+            if (s_cmd_len == 0U)
+            {
+                continue;
+            }
+            s_cmd_line[s_cmd_len] = '\0';
+            s_cmd_len = 0U;
+            app_cmd_exec(s_cmd_line, now_ms);
+        }
+        else if ((ch == '\b') || (ch == 0x7FU))
+        {
+            if (s_cmd_len > 0U)
+            {
+                s_cmd_len--;
+            }
+        }
+        else if ((ch == ' ') || (ch == '\t') ||
+                 ((ch >= 0x21U) && (ch <= 0x7EU)))
+        {
+            if (s_cmd_len < (CMD_LINE_MAX - 1U))
+            {
+                s_cmd_line[s_cmd_len] = (char)ch;
+                s_cmd_len++;
+            }
+            else
+            {
+                s_cmd_overflow = true;
+            }
+        }
+    }
+}
+
 void app_init(void)
 {
     board_init();
@@ -167,6 +752,7 @@ void app_init(void)
     /* 打开独立异常，越界/未对齐等问题能给出比 HardFault 更精确的现场 */
     fault_init();
     log_init();
+    uart_debug_init();
 
     app_print_build_info();
 
@@ -196,6 +782,20 @@ void app_init(void)
         LOG_E("can: init failed");
     }
 
+    /* S3 三个电机的控制对象；即使登记失败也会得到 NULL/未 attach 的指针，arm 会被拒绝 */
+    s_shoot_motors[0] = motor_config_motor(MOTOR_CFG_FRIC_L);
+    s_shoot_motors[1] = motor_config_motor(MOTOR_CFG_FRIC_R);
+    s_shoot_motors[2] = motor_config_motor(MOTOR_CFG_FEED);
+    shoot_init(&g_shoot, s_shoot_motors[0], s_shoot_motors[1], s_shoot_motors[2]);
+    g_ctrl_ticks   = 0U;
+    g_safety_state = SAFETY_DISARMED;
+    g_trip_reasons = 0U;
+    s_ctrl_last_ms = 0U;
+    s_ctrl_have_last = false;
+    s_cmd_len = 0U;
+    s_cmd_overflow = false;
+    LOG_I("safety: S3 DISARMED (zero output); type help on UART");
+
 #if (APP_CAN_DEBUG == 1)
     app_can_dbg_init();
 #endif
@@ -218,12 +818,31 @@ void app_run(void)
 #endif
     }
 
+    motor_mgr_tick(now_ms);
+
+    app_cmd_poll(now_ms);
+
 #if (APP_CAN_DEBUG == 1)
     app_can_dbg_tick(now_ms);
 #endif
 
-    motor_mgr_tick(now_ms);
-
     /* 大然参数轮询：内部会按 2 ms 间隔限速；没有登记电机时为空操作 */
     motor_drrobot_poll(now_ms);
+
+    /* 1 kHz 控制拍：非阻塞，没到新的一毫秒就立刻返回 */
+    if (!s_ctrl_have_last)
+    {
+        s_ctrl_have_last = true;
+        s_ctrl_last_ms = now_ms;
+        control_step(false);
+    }
+    else if (now_ms != s_ctrl_last_ms)
+    {
+        uint32_t gap = now_ms - s_ctrl_last_ms;
+
+        s_ctrl_last_ms = now_ms;
+        control_step(gap > CTRL_MAX_GAP_MS);
+    }
+
+    uart_debug_poll();
 }

@@ -81,7 +81,7 @@ extern "C" {
 #define SHOOT_FEED_STEP_DECEL_RAD_S2    2.0f    /**< 制动距离估计用的减速度（保守值） */
 #define SHOOT_FEED_UNJAM_A              3.0f    /**< unjam 反转退弹电流（A，负向） */
 #define SHOOT_FEED_UNJAM_MS             300U    /**< unjam 反转持续时间（ms），到点自动停 */
-#define SHOOT_FEED_JAM_BACK_RAD         (SHOOT_FEED_STEP_RAD * 0.5f) /**< 卡弹自动反转半槽=22.5° */
+#define SHOOT_FEED_JAM_BACK_RAD         SHOOT_FEED_STEP_RAD /**< 卡弹自动反转整槽=45°（半槽 22.5° 不够） */
 #define SHOOT_FEED_JAM_RETRIES          2U      /**< 每颗最多自动反转重试次数，之后 TRIP_STALL */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */
 #define SHOOT_BURST_MAX                 100U    /**< 一次最多 N 发 */

@@ -183,6 +183,8 @@ static void app_can_dbg_tick(uint32_t now_ms)
 #define SHOOT_MOTOR_COUNT       3U
 #define CMD_LINE_MAX            40U
 #define TLM_PERIOD_MS           20U     /**< 50 Hz VOFA FireWater 遥测 */
+#define GO_DEFAULT_FRIC_RAD_S   20.0f   /**< go 未设目标时的摩擦轮默认目标 */
+#define GO_DEFAULT_FEED_RAD_S   1.0f    /**< go 未设目标时的拨弹默认目标 */
 
 #define TRIP_USER     (1UL << 0)   /**< 串口 estop */
 #define TRIP_OFFLINE  (1UL << 1)   /**< 从未收到反馈 / 反馈超时 */
@@ -686,6 +688,42 @@ static void cmd_set_fire(const char *arg)
     }
 }
 
+/**
+ * @brief 一键发射：arm（若未使能）→ 目标为 0 时用默认 f20/t1 → fire on
+ * @note  同样经过 arm 的健康检查和拨弹互锁；TRIPPED 时必须先 clear。
+ *        已有非零目标时保留（例如先 f 25 再 go）；stop/disarm 仍是一键停。
+ */
+static void cmd_go(uint32_t now_ms)
+{
+    if (g_safety_state == SAFETY_TRIPPED)
+    {
+        LOG_W("go: tripped (0x%lX), send clear first", (unsigned long)g_trip_reasons);
+        return;
+    }
+    if (g_safety_state == SAFETY_DISARMED)
+    {
+        cmd_arm(now_ms);
+        if (g_safety_state != SAFETY_ARMED)
+        {
+            return;
+        }
+    }
+
+    if (g_shoot.fric_target_rad_s < SHOOT_FRIC_READY_MIN_RAD_S)
+    {
+        (void)shoot_set_fric_target(&g_shoot, GO_DEFAULT_FRIC_RAD_S);
+    }
+    if (g_shoot.feed_target_rad_s <= 0.0f)
+    {
+        (void)shoot_set_feed_target(&g_shoot, GO_DEFAULT_FEED_RAD_S);
+    }
+
+    shoot_set_fire(&g_shoot, true);
+    LOG_I("go: fric=%ld feed=%ld mrad/s, fire ON (feeds when wheels ready)",
+          to_milli(g_shoot.fric_target_rad_s),
+          to_milli(g_shoot.feed_target_rad_s));
+}
+
 static void app_cmd_exec(char *line, uint32_t now_ms)
 {
     char *p;
@@ -715,12 +753,16 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
 
     if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
-        LOG_I("cmd: arm|disarm|clear|estop|f <rad/s>|t <rad/s>|fire on|off|stat");
+        LOG_I("cmd: go|stop|arm|disarm|clear|estop|f <rad/s>|t <rad/s>|fire on|off|stat");
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
         cmd_stat();
+    }
+    else if ((strcmp(cmd, "go") == 0) || (strcmp(cmd, "shoot") == 0))
+    {
+        cmd_go(now_ms);
     }
     else if (strcmp(cmd, "arm") == 0)
     {

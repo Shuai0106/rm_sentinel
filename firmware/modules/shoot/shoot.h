@@ -75,7 +75,10 @@ extern "C" {
 #define SHOOT_FEED_STEP_RAD             (6.28318530718f / 8.0f)
 #define SHOOT_FEED_STEP_TOL_RAD         0.02f   /**< 到位容差（约 1.1°） */
 #define SHOOT_FEED_STEP_DONE_VEL_RAD_S  0.05f   /**< 到位时还要求速度足够小，避免滑过头 */
-#define SHOOT_FEED_POS_KP               5.0f    /**< 位置外环 P：(rad/s)/rad */
+/** 位置步进直接给电流（不再用速度 PI）：前馈驱动 + 按制动距离切换反向刹车 */
+#define SHOOT_FEED_STEP_DRIVE_A         2.2f    /**< 前进驱动电流（A） */
+#define SHOOT_FEED_STEP_BRAKE_A         2.0f    /**< 反向制动电流（A） */
+#define SHOOT_FEED_STEP_DECEL_RAD_S2    2.0f    /**< 制动距离估计用的减速度（保守值） */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */
 #define SHOOT_BURST_MAX                 100U    /**< 一次最多 N 发 */
 #define SHOOT_BURST_MAX_INTERVAL_MS     60000U
@@ -111,6 +114,9 @@ typedef struct
     bool     burst_has_started;  /**< 本次序列是否已开始过第一颗 */
     bool     step_active;        /**< 当前一颗正在走到目标位置 */
     float    step_target_rad;    /**< 当前颗的目标绝对位置（输出轴） */
+    /* 拨弹开环电流调试（feedc，仅 ARMED 时） */
+    bool     manual_current_active;
+    float    manual_current_a;
 
     /* 本周期算出的电流指令（A），由 app 在安全闸门通过后下发 */
     float   out_fric_l_a;
@@ -160,6 +166,13 @@ void shoot_set_fire(shoot_t *s, bool on);
  * @note  切换 fire_request=true；摩擦轮未就绪会等待；发完自动 fire_request=false。
  */
 bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms);
+
+/**
+ * @brief 拨弹开环电流（调试用，0 关闭）；只为摸 M2006 的启动电流/转速
+ * @param amps 0~SHOOT_FEED_CURRENT_MAX_A（只允许正转）
+ * @note 会取消连续/单发/连发，不改摩擦轮目标；0 关闭。
+ */
+bool shoot_set_manual_current(shoot_t *s, float amps);
 
 /**
  * @brief 两摩擦轮是否达到“就绪”门槛（带拨弹回差）

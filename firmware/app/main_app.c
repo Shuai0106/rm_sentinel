@@ -358,7 +358,7 @@ static void control_step(bool late)
             {
                 safety_trip(TRIP_APPLY);
             }
-            else if (g_shoot.feeding &&
+            else if ((g_shoot.feeding || g_shoot.manual_current_active) &&
                      (g_shoot.out_feed_a >= SHOOT_FEED_STALL_CURRENT_A) &&
                      (s_shoot_motors[2] != NULL) &&
                      (fabsf(s_shoot_motors[2]->state.vel_rad_s) < SHOOT_FEED_STALL_VEL_RAD_S))
@@ -723,6 +723,34 @@ static void cmd_set_fire(const char *arg)
     }
 }
 
+/** 拨弹开环电流调试：feedc <A>（0 停止）；只在 ARMED 时有效，不驱动摩擦轮 */
+static void cmd_feedc(const char *arg)
+{
+    float v;
+
+    if (g_safety_state != SAFETY_ARMED)
+    {
+        LOG_W("feedc: arm first");
+        return;
+    }
+    if ((arg == NULL) || (!parse_nonneg_float(arg, &v)) ||
+        (v > SHOOT_FEED_CURRENT_MAX_A) ||
+        (!shoot_set_manual_current(&g_shoot, v)))
+    {
+        LOG_W("feedc: need 0..%lu mA",
+              (unsigned long)(SHOOT_FEED_CURRENT_MAX_A * 1000.0f));
+        return;
+    }
+    if (v > 0.0f)
+    {
+        LOG_I("feedc: %ld mA open-loop (feedc 0 to stop)", to_milli(v));
+    }
+    else
+    {
+        LOG_I("feedc: OFF");
+    }
+}
+
 /** 解析无符号十进制整数，*end 指向第一个非数字字符（可为 '\0'） */
 static bool parse_u32(const char *s, uint32_t *out, const char **end)
 {
@@ -913,7 +941,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
 
     if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
-        LOG_I("cmd: go|stop|shot|burst N [ms]|arm|disarm|clear|estop|f/t <rad/s>|fire on|off|stat");
+        LOG_I("cmd: go|stop|shot|burst N [ms]|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
@@ -959,6 +987,10 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     else if (strcmp(cmd, "fire") == 0)
     {
         cmd_set_fire(arg);
+    }
+    else if (strcmp(cmd, "feedc") == 0)
+    {
+        cmd_feedc(arg);
     }
     else
     {

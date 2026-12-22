@@ -393,9 +393,28 @@ bool shoot_update(shoot_t *s, uint32_t now_ms)
                 }
                 else if (err < -SHOOT_FEED_STEP_TOL_RAD)
                 {
-                    /* 过冲：先刹停，再缓慢倒车回目标位置 */
-                    out_f = (vf > 0.0f) ? -SHOOT_FEED_STEP_BRAKE_A
-                                        : -SHOOT_FEED_STEP_DRIVE_A;
+                    /* 反向（过冲回退 / 卡弹反转）：与前进对称，按制动距离提前刹车。
+                     * 之前这里没有刹车距离判断，-6A 会把速度冲到 -16rad/s 再冲过头。 */
+                    float dist = (-err) - SHOOT_FEED_STEP_TOL_RAD;
+
+                    if (vf < 0.0f)
+                    {
+                        float brake_dist = (vf * vf) /
+                                           (2.0f * SHOOT_FEED_STEP_DECEL_RAD_S2);
+
+                        if (brake_dist >= dist)
+                        {
+                            out_f = SHOOT_FEED_STEP_BRAKE_A;
+                        }
+                        else
+                        {
+                            out_f = -SHOOT_FEED_STEP_DRIVE_A;
+                        }
+                    }
+                    else
+                    {
+                        out_f = -SHOOT_FEED_STEP_DRIVE_A;
+                    }
                     s->feed_ramp_rad_s = 0.0f;
                 }
                 else

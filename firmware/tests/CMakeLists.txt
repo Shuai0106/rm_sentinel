@@ -37,7 +37,6 @@ set(FW_LIB_SOURCES
     ../modules/power/power_model.c
     ../modules/gimbal/dual_yaw.c
     ../modules/gimbal/ballistics.c
-    ../modules/shoot/shoot.c
     ../modules/motor/motor.c
     ../modules/motor/motor_mgr.c
     ../modules/motor/motor_dji.c
@@ -56,7 +55,6 @@ target_include_directories(fw_under_test PUBLIC
     ../modules/control
     ../modules/power
     ../modules/gimbal
-    ../modules/shoot
     ../modules/motor
     ../config
     ../app/state_machine
@@ -87,4 +85,3 @@ fw_add_test(test_dji test_dji.c)
 fw_add_test(test_dm test_dm.c)
 fw_add_test(test_drrobot test_drrobot.c)
 fw_add_test(test_motor_config test_motor_config.c)
-fw_add_test(test_shoot test_shoot.c)

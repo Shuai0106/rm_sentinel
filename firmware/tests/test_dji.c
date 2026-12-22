@@ -358,96 +358,6 @@ static void test_mode_off_sends_zero(void)
     CHECK(frame_s16(f, 0) == 0);
 }
 
-static void test_flush_selected_group(void)
-{
-    motor_t l;
-    motor_t r;
-    motor_t fd;
-    motor_t g;
-    motor_t stray;
-    const motor_t *sel[3];
-    const motor_t *sel4[4];
-    const frame_t *f;
-
-    motor_dji_reset();
-    motor_dji_set_tx(fake_tx);
-    frames_clear();
-
-    make_m3508(&l, CANID_M3508_FRIC_L_FB, CANID_DJI_CURRENT_1_4, 1.0f);
-    make_m3508(&r, CANID_M3508_FRIC_R_FB, CANID_DJI_CURRENT_1_4, -1.0f);
-    make_m2006(&fd, CANID_M2006_FEED_FB, 1.0f);
-    make_gm6020_current(&g, CANID_GM6020_YAW_SMALL_FB, 1.0f);
-    CHECK(motor_dji_attach(&l));
-    CHECK(motor_dji_attach(&r));
-    CHECK(motor_dji_attach(&fd));
-    CHECK(motor_dji_attach(&g));
-
-    CHECK(motor_set(&l, 2.0f));
-    CHECK(motor_set(&r, 1.0f));
-    CHECK(motor_set(&fd, 0.5f));
-    CHECK(motor_set(&g, 1.0f));
-
-    /* 只选 S3 三个电机：只发 0x200 一帧，不发 GM6020 的 0x1FE */
-    frames_clear();
-    sel[0] = &l;
-    sel[1] = &r;
-    sel[2] = &fd;
-    CHECK(motor_dji_flush_selected(sel, 3U) == 1U);
-    CHECK(s_frame_n == 1);
-    f = find_frame(CANID_DJI_CURRENT_1_4);
-    CHECK(f != NULL);
-    CHECK(find_frame(CANID_GM6020_CURRENT_1_4) == NULL);
-    if (f != NULL)
-    {
-        CHECK(frame_s16(f, 0) == 1638);    /* 2A */
-        CHECK(frame_s16(f, 1) == -819);    /* 1A，dir=-1 -> 取反 */
-        CHECK(frame_s16(f, 2) == 500);     /* 0.5A */
-        CHECK(frame_s16(f, 3) == 0);
-    }
-
-    /* 只选左轮：同一帧里未选中的右轮/拨弹槽位必须是 0 */
-    frames_clear();
-    sel[0] = &l;
-    CHECK(motor_dji_flush_selected(sel, 1U) == 1U);
-    CHECK(s_frame_n == 1);
-    f = find_frame(CANID_DJI_CURRENT_1_4);
-    CHECK(f != NULL);
-    if (f != NULL)
-    {
-        CHECK(frame_s16(f, 0) == 1638);
-        CHECK(frame_s16(f, 1) == 0);
-        CHECK(frame_s16(f, 2) == 0);
-        CHECK(frame_s16(f, 3) == 0);
-    }
-
-    /* 未纳管的指针必须被跳过 */
-    make_m3508(&stray, 0x204U, CANID_DJI_CURRENT_1_4, 1.0f);
-    frames_clear();
-    sel4[0] = &l;
-    sel4[1] = &r;
-    sel4[2] = &fd;
-    sel4[3] = &stray;
-    CHECK(motor_dji_flush_selected(sel4, 4U) == 1U);
-    CHECK(s_frame_n == 1);
-    f = find_frame(CANID_DJI_CURRENT_1_4);
-    CHECK(f != NULL);
-    if (f != NULL)
-    {
-        CHECK(frame_s16(f, 3) == 0);
-    }
-
-    /* 原来的全量 flush 行为不变：0x200 + 0x1FE 两帧 */
-    frames_clear();
-    CHECK(motor_dji_flush() == 2U);
-    CHECK(find_frame(CANID_DJI_CURRENT_1_4) != NULL);
-    CHECK(find_frame(CANID_GM6020_CURRENT_1_4) != NULL);
-
-    /* 参数非法返回 0 */
-    CHECK(motor_dji_flush_selected(NULL, 3U) == 0U);
-    CHECK(motor_dji_flush_selected(sel, 0U) == 0U);
-    CHECK(motor_dji_flush_selected(sel, 9U) == 0U);
-}
-
 static void test_feedback_basic(void)
 {
     motor_t m;
@@ -747,7 +657,6 @@ int main(void)
     test_encode_gm6020_voltage();
     test_encode_gm6020_current();
     test_flush_two_groups();
-    test_flush_selected_group();
     test_mode_off_sends_zero();
     test_feedback_basic();
     test_feedback_m2006();

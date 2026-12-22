@@ -490,6 +490,14 @@ static void app_telemetry_tick(uint32_t now_ms)
 {
     int n;
 
+    /* 只在 ARMED 时发遥测：go 后自动开始，stop/disarm 后自动停。
+     * DISARMED 滑行/空闲数据不再占用串口缓冲，也不会把开火段淹没在 0 里。 */
+    if (g_safety_state != SAFETY_ARMED)
+    {
+        s_tlm_started = false;
+        return;
+    }
+
     if (s_tlm_started && ((uint32_t)(now_ms - s_tlm_last_ms) < TLM_PERIOD_MS))
     {
         return;

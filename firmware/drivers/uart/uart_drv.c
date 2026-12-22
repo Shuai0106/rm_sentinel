@@ -14,7 +14,7 @@
 #define UART_SPIN_LIMIT     200000U
 
 /* 普通日志的发送环形缓冲（大小必须是 2 的幂） */
-#define UART_TX_BUF_SIZE    1024U
+#define UART_TX_BUF_SIZE    2048U
 #define UART_TX_BUF_MASK    (UART_TX_BUF_SIZE - 1U)
 
 static uint8_t  s_tx_buf[UART_TX_BUF_SIZE];

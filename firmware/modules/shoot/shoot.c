@@ -181,12 +181,12 @@ bool shoot_set_manual_current(shoot_t *s, float amps)
     {
         return false;
     }
-    if ((amps < 0.0f) || (amps > SHOOT_FEED_CURRENT_MAX_A))
+    if (fabsf(amps) > SHOOT_FEED_CURRENT_MAX_A)
     {
         return false;
     }
 
-    s->manual_current_active = (amps > 0.0f);
+    s->manual_current_active = (fabsf(amps) > 0.0f);
     s->manual_current_a = amps;
 
     if (s->manual_current_active)

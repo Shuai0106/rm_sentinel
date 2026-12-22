@@ -211,6 +211,8 @@ static motor_t *s_shoot_motors[SHOOT_MOTOR_COUNT];
 static uint32_t s_ctrl_last_ms = 0U;
 static bool     s_ctrl_have_last = false;
 static uint32_t s_feed_stall_ms = 0U;
+static bool     s_unjam_active = false;
+static uint32_t s_unjam_until_ms = 0U;
 
 static char    s_cmd_line[CMD_LINE_MAX];
 static uint8_t s_cmd_len = 0U;
@@ -359,7 +361,7 @@ static void control_step(bool late)
                 safety_trip(TRIP_APPLY);
             }
             else if ((g_shoot.feeding || g_shoot.manual_current_active) &&
-                     (g_shoot.out_feed_a >= SHOOT_FEED_STALL_CURRENT_A) &&
+                     (fabsf(g_shoot.out_feed_a) >= SHOOT_FEED_STALL_CURRENT_A) &&
                      (s_shoot_motors[2] != NULL) &&
                      (fabsf(s_shoot_motors[2]->state.vel_rad_s) < SHOOT_FEED_STALL_VEL_RAD_S))
             {
@@ -615,11 +617,12 @@ static void lower_str(char *p)
     }
 }
 
-/** 解析非负十进制小数（不带符号/指数），必须整个 token 都合法 */
-static bool parse_nonneg_float(const char *s, float *out)
+/** 解析十进制小数（可带 +/-，不带指数），必须整个 token 都合法 */
+static bool parse_float_value(const char *s, float *out)
 {
     float v = 0.0f;
     float scale = 0.1f;
+    float sign = 1.0f;
     bool  any = false;
 
     if ((s == NULL) || (out == NULL))
@@ -628,6 +631,15 @@ static bool parse_nonneg_float(const char *s, float *out)
     }
 
     s = skip_ws((char *)s);
+    if (*s == '+')
+    {
+        s++;
+    }
+    else if (*s == '-')
+    {
+        sign = -1.0f;
+        s++;
+    }
     while ((*s >= '0') && (*s <= '9'))
     {
         v = v * 10.0f + (float)(*s - '0');
@@ -652,7 +664,7 @@ static bool parse_nonneg_float(const char *s, float *out)
         return false;
     }
 
-    *out = v;
+    *out = sign * v;
     return true;
 }
 
@@ -665,7 +677,7 @@ static void cmd_set_fric(const char *arg)
         LOG_W("f: refused, send arm first");
         return;
     }
-    if ((arg == NULL) || (!parse_nonneg_float(arg, &v)) ||
+    if ((arg == NULL) || (!parse_float_value(arg, &v)) ||
         (!shoot_set_fric_target(&g_shoot, v)))
     {
         LOG_W("f: need 0..%lu mrad/s",
@@ -684,7 +696,7 @@ static void cmd_set_feed(const char *arg)
         LOG_W("t: refused, send arm first");
         return;
     }
-    if ((arg == NULL) || (!parse_nonneg_float(arg, &v)) ||
+    if ((arg == NULL) || (!parse_float_value(arg, &v)) ||
         (!shoot_set_feed_target(&g_shoot, v)))
     {
         LOG_W("t: need 0..%lu mrad/s",
@@ -723,7 +735,7 @@ static void cmd_set_fire(const char *arg)
     }
 }
 
-/** 拨弹开环电流调试：feedc <A>（0 停止）；只在 ARMED 时有效，不驱动摩擦轮 */
+/** 拨弹开环电流调试/反转：feedc <A>（可负；0 停止）；只在 ARMED 时有效，不驱动摩擦轮 */
 static void cmd_feedc(const char *arg)
 {
     float v;
@@ -733,22 +745,54 @@ static void cmd_feedc(const char *arg)
         LOG_W("feedc: arm first");
         return;
     }
-    if ((arg == NULL) || (!parse_nonneg_float(arg, &v)) ||
-        (v > SHOOT_FEED_CURRENT_MAX_A) ||
+    if ((arg == NULL) || (!parse_float_value(arg, &v)) ||
+        (fabsf(v) > SHOOT_FEED_CURRENT_MAX_A) ||
         (!shoot_set_manual_current(&g_shoot, v)))
     {
-        LOG_W("feedc: need 0..%lu mA",
+        LOG_W("feedc: need -%lu..%lu mA",
+              (unsigned long)(SHOOT_FEED_CURRENT_MAX_A * 1000.0f),
               (unsigned long)(SHOOT_FEED_CURRENT_MAX_A * 1000.0f));
         return;
     }
     if (v > 0.0f)
     {
-        LOG_I("feedc: %ld mA open-loop (feedc 0 to stop)", to_milli(v));
+        LOG_I("feedc: %ld mA forward (feedc 0 to stop)", to_milli(v));
+    }
+    else if (v < 0.0f)
+    {
+        LOG_I("feedc: %ld mA REVERSE (feedc 0 to stop)", to_milli(v));
     }
     else
     {
         LOG_I("feedc: OFF");
     }
+}
+
+/** unjam：清错/arm 后反转 SHOOT_FEED_UNJAM_A 持续 SHOOT_FEED_UNJAM_MS（到点自动停） */
+static void cmd_unjam(uint32_t now_ms)
+{
+    if (g_safety_state == SAFETY_TRIPPED)
+    {
+        cmd_clear();
+    }
+    if (g_safety_state == SAFETY_DISARMED)
+    {
+        cmd_arm(now_ms);
+    }
+    if (g_safety_state != SAFETY_ARMED)
+    {
+        LOG_W("unjam: not armed");
+        return;
+    }
+    if (!shoot_set_manual_current(&g_shoot, -SHOOT_FEED_UNJAM_A))
+    {
+        LOG_W("unjam: failed");
+        return;
+    }
+    s_unjam_active = true;
+    s_unjam_until_ms = now_ms + SHOOT_FEED_UNJAM_MS;
+    LOG_I("unjam: reverse %ld mA for %lu ms",
+          to_milli(SHOOT_FEED_UNJAM_A), (unsigned long)SHOOT_FEED_UNJAM_MS);
 }
 
 /** 解析无符号十进制整数，*end 指向第一个非数字字符（可为 '\0'） */
@@ -941,7 +985,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
 
     if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
-        LOG_I("cmd: go|stop|shot|burst N [ms]|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
+        LOG_I("cmd: go|stop|shot|burst N [ms]|unjam|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
@@ -991,6 +1035,10 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     else if (strcmp(cmd, "feedc") == 0)
     {
         cmd_feedc(arg);
+    }
+    else if (strcmp(cmd, "unjam") == 0)
+    {
+        cmd_unjam(now_ms);
     }
     else
     {
@@ -1123,6 +1171,13 @@ void app_run(void)
     motor_mgr_tick(now_ms);
 
     app_cmd_poll(now_ms);
+
+    if (s_unjam_active && ((int32_t)(now_ms - s_unjam_until_ms) >= 0))
+    {
+        s_unjam_active = false;
+        (void)shoot_set_manual_current(&g_shoot, 0.0f);
+        LOG_I("unjam: done");
+    }
 
 #if (APP_CAN_DEBUG == 1)
     app_can_dbg_tick(now_ms);

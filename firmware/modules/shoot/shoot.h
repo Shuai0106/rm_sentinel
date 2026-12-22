@@ -79,6 +79,8 @@ extern "C" {
 #define SHOOT_FEED_STEP_DRIVE_A         6.0f    /**< 前进驱动电流（A）；5A 仍卡，最后试 6A；再不行改机械 */
 #define SHOOT_FEED_STEP_BRAKE_A         2.0f    /**< 反向制动电流（A） */
 #define SHOOT_FEED_STEP_DECEL_RAD_S2    2.0f    /**< 制动距离估计用的减速度（保守值） */
+#define SHOOT_FEED_UNJAM_A              3.0f    /**< unjam 反转退弹电流（A，负向） */
+#define SHOOT_FEED_UNJAM_MS             300U    /**< unjam 反转持续时间（ms），到点自动停 */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */
 #define SHOOT_BURST_MAX                 100U    /**< 一次最多 N 发 */
 #define SHOOT_BURST_MAX_INTERVAL_MS     60000U
@@ -168,8 +170,8 @@ void shoot_set_fire(shoot_t *s, bool on);
 bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms);
 
 /**
- * @brief 拨弹开环电流（调试用，0 关闭）；只为摸 M2006 的启动电流/转速
- * @param amps 0~SHOOT_FEED_CURRENT_MAX_A（只允许正转）
+ * @brief 拨弹开环电流（调试/反转排卡用，0 关闭）
+ * @param amps -SHOOT_FEED_CURRENT_MAX_A ~ +SHOOT_FEED_CURRENT_MAX_A（正=送弹，负=反转）
  * @note 会取消连续/单发/连发，不改摩擦轮目标；0 关闭。
  */
 bool shoot_set_manual_current(shoot_t *s, float amps);

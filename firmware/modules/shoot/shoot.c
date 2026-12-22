@@ -131,10 +131,44 @@ bool shoot_set_feed_target(shoot_t *s, float rad_s)
 
 void shoot_set_fire(shoot_t *s, bool on)
 {
-    if (s != NULL)
+    if (s == NULL)
     {
-        s->fire_request = on;
+        return;
     }
+
+    s->fire_request = on;
+    s->burst_active = false;
+    s->burst_left = 0U;
+    s->burst_has_started = false;
+    s->step_active = false;
+    s->feed_ramp_rad_s = 0.0f;
+    pid_reset(&s->pid_feed);
+
+    if (!on)
+    {
+        s->feeding = false;
+    }
+}
+
+bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms)
+{
+    if ((s == NULL) || (count == 0U) || (count > SHOOT_BURST_MAX) ||
+        (interval_ms > SHOOT_BURST_MAX_INTERVAL_MS))
+    {
+        return false;
+    }
+
+    s->burst_active       = true;
+    s->burst_left         = count;
+    s->burst_interval_ms  = interval_ms;
+    s->burst_has_started  = false;
+    s->last_step_start_ms = 0U;
+    s->step_active        = false;
+    s->step_target_rad    = 0.0f;
+    s->fire_request       = true;
+    s->feed_ramp_rad_s    = 0.0f;
+    pid_reset(&s->pid_feed);
+    return true;
 }
 
 bool shoot_fric_ready(const shoot_t *s)
@@ -164,7 +198,7 @@ bool shoot_fric_ready(const shoot_t *s)
            (s->fric_r->state.vel_rad_s >= threshold);
 }
 
-bool shoot_update(shoot_t *s)
+bool shoot_update(shoot_t *s, uint32_t now_ms)
 {
     float vl;
     float vr;
@@ -220,8 +254,87 @@ bool shoot_update(shoot_t *s)
     feed_on = s->fire_request && shoot_fric_ready(s);
     s->feeding = feed_on;
 
-    if (feed_on)
+    if (!feed_on)
     {
+        /* 不拨弹或摩擦轮未就绪：拨弹输出为 0（自由滑行），清积分避免下次突跳。
+         * 单发/连发序列保留：摩擦轮就绪后继续。 */
+        s->feed_ramp_rad_s = 0.0f;
+        pid_reset(&s->pid_feed);
+        out_f = 0.0f;
+    }
+    else if (s->burst_active)
+    {
+        /* 单发 / 连发：每颗按拨盘输出轴位置前进 45°（8 槽） */
+        if (!s->step_active)
+        {
+            bool due = (!s->burst_has_started) ||
+                       ((uint32_t)(now_ms - s->last_step_start_ms) >= s->burst_interval_ms);
+
+            if ((s->burst_left > 0U) && due)
+            {
+                s->step_target_rad = s->feed->state.pos_rad + SHOOT_FEED_STEP_RAD;
+                s->step_active = true;
+                s->burst_has_started = true;
+                s->last_step_start_ms = now_ms;
+                s->burst_left--;
+                s->feed_ramp_rad_s = 0.0f;
+                pid_reset(&s->pid_feed);
+            }
+        }
+
+        if (s->step_active)
+        {
+            float err = s->step_target_rad - s->feed->state.pos_rad;
+
+            if ((err <= SHOOT_FEED_STEP_TOL_RAD) &&
+                (fabsf(vf) < SHOOT_FEED_STEP_DONE_VEL_RAD_S))
+            {
+                /* 到位且基本停稳：结束这一颗 */
+                s->step_active = false;
+                s->feed_ramp_rad_s = 0.0f;
+                pid_reset(&s->pid_feed);
+                out_f = 0.0f;
+            }
+            else
+            {
+                float vcmd = SHOOT_FEED_POS_KP * err;
+
+                if (vcmd > s->feed_target_rad_s)
+                {
+                    vcmd = s->feed_target_rad_s;
+                }
+                if (vcmd < 0.0f)
+                {
+                    vcmd = 0.0f;
+                }
+                s->feed_ramp_rad_s = vcmd;
+
+                out_f = pid_update(&s->pid_feed, vcmd, vf);
+                if (pid_fault(&s->pid_feed))
+                {
+                    zero_outputs(s);
+                    s->feeding = false;
+                    return false;
+                }
+            }
+        }
+        else
+        {
+            s->feed_ramp_rad_s = 0.0f;
+            out_f = 0.0f;
+        }
+
+        if ((s->burst_left == 0U) && (!s->step_active))
+        {
+            /* 全部发完：结束序列，摩擦轮继续按 f 目标转 */
+            s->burst_active = false;
+            s->fire_request = false;
+            s->feeding = false;
+        }
+    }
+    else
+    {
+        /* 连续拨弹：原速度斜坡 + 速度 PI */
         const float step = SHOOT_FEED_ACCEL_RAD_S2 * SHOOT_DT_S;
         s->feed_ramp_rad_s = ramp_limit(s->feed_ramp_rad_s, s->feed_target_rad_s,
                                         step, step);
@@ -236,13 +349,6 @@ bool shoot_update(shoot_t *s)
             s->feeding = false;
             return false;
         }
-    }
-    else
-    {
-        /* 不拨弹或摩擦轮未就绪：拨弹输出为 0（自由滑行），清积分避免下次突跳 */
-        s->feed_ramp_rad_s = 0.0f;
-        pid_reset(&s->pid_feed);
-        out_f = 0.0f;
     }
 
     /* --- 输出限幅 + 有限值检查 ------------------------------------------- */

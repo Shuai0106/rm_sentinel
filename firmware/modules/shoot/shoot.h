@@ -13,7 +13,8 @@
   *   shoot_reset()           清目标/斜坡/PID/输出（arm、disarm、trip 后调用）
   *   shoot_set_fric_target() 摩擦轮目标转速（输出轴 rad/s，0~30）
   *   shoot_set_feed_target() 拨弹目标转速（输出轴 rad/s，0~3）
-  *   shoot_set_fire()        fire 请求（是否允许拨弹）；真正拨弹还要摩擦轮就绪
+  *   shoot_set_fire()        fire 请求（连续拨弹）；真正拨弹还要摩擦轮就绪
+  *   shoot_schedule_burst()  单发/连发 N 发（按拨盘位置步进，间隔 ms）
   *   shoot_fric_ready()      两摩擦轮是否达到目标转速的约定比例
   *   shoot_update()          每个 1 ms 控制周期调用一次，刷新三路输出
   *
@@ -24,7 +25,7 @@
   * 安全相关（与 app 的安全闸门配合）
   *   - 目标速度都是斜坡上升，不给阶跃。
   *   - 输出电流限幅：摩擦轮 ±4 A/路（配置表上限 ±20 A）；
-  *     拨弹 ±2.5 A（配置表上限 ±10 A）。
+  *     拨弹 ±4 A（配置表上限 ±10 A；起始静摩擦余量，靠堵转保护兜底）。
   *   - 拨弹互锁：fire_request 且两摩擦轮都 >= max(5 rad/s, 80% 目标) 才开始拨弹；
   *     已在拨弹时低于 max(5 rad/s, 70% 目标) 就停（带回差，避免边界抖动）。
   *   - fire_request 撤销、摩擦轮未就绪、目标改 0：拨弹输出立即为 0（自由滑行）。
@@ -64,11 +65,25 @@ extern "C" {
 
 /** 拨弹盘（输出轴转速） */
 #define SHOOT_FEED_VEL_MAX_RAD_S        3.0f    /**< 目标上限（约 1030 转子 rpm） */
-#define SHOOT_FEED_CURRENT_MAX_A        2.5f    /**< 电流限幅（配置表上限 10 A） */
+#define SHOOT_FEED_CURRENT_MAX_A        4.0f    /**< 电流限幅（配置表上限 10 A） */
 #define SHOOT_FEED_ACCEL_RAD_S2         0.5f    /**< 目标斜坡：0→1 约 2 s */
-#define SHOOT_FEED_KP                   0.80f   /**< A / (rad/s) */
-#define SHOOT_FEED_KI                   3.0f    /**< A / (rad/s·s) */
+#define SHOOT_FEED_KP                   0.50f   /**< A / (rad/s) */
+#define SHOOT_FEED_KI                   0.8f    /**< A / (rad/s·s)（原 3.0 振荡，调小） */
 #define SHOOT_FEED_DEADBAND_RAD_S       0.01f
+
+/** 单发 / 连发：按 M2006 输出轴位置步进（8 槽拨弹盘：360/8 = 45°） */
+#define SHOOT_FEED_STEP_RAD             (6.28318530718f / 8.0f)
+#define SHOOT_FEED_STEP_TOL_RAD         0.02f   /**< 到位容差（约 1.1°） */
+#define SHOOT_FEED_STEP_DONE_VEL_RAD_S  0.05f   /**< 到位时还要求速度足够小，避免滑过头 */
+#define SHOOT_FEED_POS_KP               5.0f    /**< 位置外环 P：(rad/s)/rad */
+#define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */
+#define SHOOT_BURST_MAX                 100U    /**< 一次最多 N 发 */
+#define SHOOT_BURST_MAX_INTERVAL_MS     60000U
+
+/** 堵转保护（app 的 1 kHz 控制拍用）：feeding 且电流 >= 一半限幅 + 速度≈0 持续 MS */
+#define SHOOT_FEED_STALL_CURRENT_A      (SHOOT_FEED_CURRENT_MAX_A * 0.5f)
+#define SHOOT_FEED_STALL_VEL_RAD_S      0.05f
+#define SHOOT_FEED_STALL_MS             400U
 
 /* ------------------------------ 数据结构 -------------------------------- */
 
@@ -88,6 +103,14 @@ typedef struct
     float   feed_ramp_rad_s;    /**< 斜坡后的拨弹目标 */
     bool    fire_request;       /**< 用户 fire 请求 */
     bool    feeding;            /**< 当前是否满足互锁、正在拨弹 */
+    /* 单发 / 连发（位置步进）状态 */
+    bool     burst_active;       /**< 单发/连发序列进行中 */
+    uint16_t burst_left;         /**< 尚未开始拨送的颗数 */
+    uint32_t burst_interval_ms;  /**< 相邻两颗开始拨送的间隔 */
+    uint32_t last_step_start_ms; /**< 上一颗开始时刻 */
+    bool     burst_has_started;  /**< 本次序列是否已开始过第一颗 */
+    bool     step_active;        /**< 当前一颗正在走到目标位置 */
+    float    step_target_rad;    /**< 当前颗的目标绝对位置（输出轴） */
 
     /* 本周期算出的电流指令（A），由 app 在安全闸门通过后下发 */
     float   out_fric_l_a;
@@ -125,9 +148,18 @@ bool shoot_set_fric_target(shoot_t *s, float rad_s);
 bool shoot_set_feed_target(shoot_t *s, float rad_s);
 
 /**
- * @brief 设置 fire 请求（关掉时拨弹输出在下一个 update 变为 0）
+ * @brief 设置连续拨弹 fire 请求（关掉时取消单发/连发序列并在下一拍停拨）
  */
 void shoot_set_fire(shoot_t *s, bool on);
+
+/**
+ * @brief 安排单发/连发：每个 shot 让拨盘前进 SHOOT_FEED_STEP_RAD（45°）
+ * @param count       发数（1~SHOOT_BURST_MAX）
+ * @param interval_ms 相邻两颗开始拨送的间隔（0~SHOOT_BURST_MAX_INTERVAL_MS）
+ * @return false 参数非法
+ * @note  切换 fire_request=true；摩擦轮未就绪会等待；发完自动 fire_request=false。
+ */
+bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms);
 
 /**
  * @brief 两摩擦轮是否达到“就绪”门槛（带拨弹回差）
@@ -137,9 +169,10 @@ bool shoot_fric_ready(const shoot_t *s);
 
 /**
  * @brief 每 1 ms 调用一次
+ * @param now_ms 当前毫秒时刻（单发/连发间隔用；允许 32 位回绕）
  * @return true 正常；false 表示输入非法 / 电机未绑定 / PID 故障（三路输出已清零）
  */
-bool shoot_update(shoot_t *s);
+bool shoot_update(shoot_t *s, uint32_t now_ms);
 
 #ifdef __cplusplus
 }

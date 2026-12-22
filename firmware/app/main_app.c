@@ -192,6 +192,7 @@ static void app_can_dbg_tick(uint32_t now_ms)
 #define TRIP_LATE     (1UL << 3)   /**< 控制拍间隔 > 1 ms */
 #define TRIP_DATA     (1UL << 4)   /**< 数据非法 / 未绑定 / PID 故障 */
 #define TRIP_APPLY    (1UL << 5)   /**< motor_set 拒绝指令 */
+#define TRIP_STALL    (1UL << 6)   /**< 拨弹堵转（高电流但速度≈0 持续超时） */
 
 typedef enum
 {
@@ -209,6 +210,7 @@ shoot_t           g_shoot;
 static motor_t *s_shoot_motors[SHOOT_MOTOR_COUNT];
 static uint32_t s_ctrl_last_ms = 0U;
 static bool     s_ctrl_have_last = false;
+static uint32_t s_feed_stall_ms = 0U;
 
 static char    s_cmd_line[CMD_LINE_MAX];
 static uint8_t s_cmd_len = 0U;
@@ -304,6 +306,7 @@ static void safety_trip(uint32_t reasons)
     {
         g_trip_reasons = reasons;
         g_safety_state = SAFETY_TRIPPED;
+        s_feed_stall_ms = 0U;
         shoot_reset(&g_shoot);
         shoot_zero_apply();
         LOG_E("safety: TRIP reasons=0x%lX -> zero, need clear+arm",
@@ -339,7 +342,7 @@ static void control_step(bool late)
         {
             safety_trip(r);
         }
-        else if (!shoot_update(&g_shoot))
+        else if (!shoot_update(&g_shoot, s_ctrl_last_ms))
         {
             safety_trip(TRIP_DATA);
         }
@@ -355,12 +358,29 @@ static void control_step(bool late)
             {
                 safety_trip(TRIP_APPLY);
             }
+            else if (g_shoot.feeding &&
+                     (g_shoot.out_feed_a >= SHOOT_FEED_STALL_CURRENT_A) &&
+                     (s_shoot_motors[2] != NULL) &&
+                     (fabsf(s_shoot_motors[2]->state.vel_rad_s) < SHOOT_FEED_STALL_VEL_RAD_S))
+            {
+                s_feed_stall_ms++;
+                if (s_feed_stall_ms >= SHOOT_FEED_STALL_MS)
+                {
+                    s_feed_stall_ms = 0U;
+                    safety_trip(TRIP_STALL);
+                }
+            }
+            else
+            {
+                s_feed_stall_ms = 0U;
+            }
         }
     }
 
     if (g_safety_state != SAFETY_ARMED)
     {
         /* DISARMED / TRIPPED：每个 1 kHz 拍明确下发 0 电流 */
+        s_feed_stall_ms = 0U;
         shoot_zero_apply();
     }
 
@@ -406,6 +426,7 @@ static void cmd_arm(uint32_t now_ms)
     }
 
     shoot_reset(&g_shoot);
+    s_feed_stall_ms = 0U;
     g_trip_reasons = 0U;
     g_safety_state = SAFETY_ARMED;
     LOG_I("safety: ARMED, targets 0");
@@ -480,10 +501,15 @@ static float motor_cur_or_zero(uint8_t i)
     return (s_shoot_motors[i] != NULL) ? s_shoot_motors[i]->state.current_a : 0.0f;
 }
 
+static float motor_pos_or_zero(uint8_t i)
+{
+    return (s_shoot_motors[i] != NULL) ? s_shoot_motors[i]->state.pos_rad : 0.0f;
+}
+
 /**
  * @brief 50 Hz 原始 CSV 遥测（VOFA FireWater：逗号分隔、\n 结尾、无日志前缀）
  * @note  顺序：ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,
- *        fTgt,fRamp,fVel,fOut,fCur（速度 mrad/s，电流 mA，温度 ℃）
+ *        fTgt,fRamp,fVel,fOut,fCur,fPos（速度 mrad/s，电流 mA，温度 ℃，角度 mrad）
  *        非阻塞写入 UART 环形缓冲；满了整条丢弃，不影响控制周期。
  */
 static void app_telemetry_tick(uint32_t now_ms)
@@ -506,7 +532,7 @@ static void app_telemetry_tick(uint32_t now_ms)
     s_tlm_last_ms = now_ms;
 
     n = snprintf(s_tlm_buf, sizeof(s_tlm_buf),
-                 "%lu,%lu,%u,%u,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                 "%lu,%lu,%u,%u,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
                  (unsigned long)now_ms,
                  (unsigned long)g_safety_state,
                  (unsigned)g_shoot.fire_request,
@@ -526,7 +552,8 @@ static void app_telemetry_tick(uint32_t now_ms)
                  to_milli(g_shoot.feed_ramp_rad_s),
                  to_milli(motor_vel_or_zero(2U)),
                  to_milli(g_shoot.out_feed_a),
-                 to_milli(motor_cur_or_zero(2U)));
+                 to_milli(motor_cur_or_zero(2U)),
+                 to_milli(motor_pos_or_zero(2U)));
 
     if (n > 0)
     {
@@ -696,6 +723,138 @@ static void cmd_set_fire(const char *arg)
     }
 }
 
+/** 解析无符号十进制整数，*end 指向第一个非数字字符（可为 '\0'） */
+static bool parse_u32(const char *s, uint32_t *out, const char **end)
+{
+    uint32_t v = 0U;
+    bool any = false;
+
+    if ((s == NULL) || (out == NULL))
+    {
+        return false;
+    }
+    while ((*s >= '0') && (*s <= '9'))
+    {
+        if (v > 1000000U)
+        {
+            return false;
+        }
+        v = v * 10U + (uint32_t)(*s - '0');
+        any = true;
+        s++;
+    }
+    if (!any)
+    {
+        return false;
+    }
+    *out = v;
+    if (end != NULL)
+    {
+        *end = s;
+    }
+    return true;
+}
+
+/** arm（若未使能），复用同样的健康检查；TRIPPED 拒绝 */
+static bool ensure_armed(uint32_t now_ms)
+{
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        return true;
+    }
+    if (g_safety_state == SAFETY_TRIPPED)
+    {
+        LOG_W("shot: tripped (0x%lX), send clear first", (unsigned long)g_trip_reasons);
+        return false;
+    }
+    cmd_arm(now_ms);
+    return (g_safety_state == SAFETY_ARMED);
+}
+
+/** 未设置有效目标时用默认 f20 / t1 */
+static void prepare_shot_targets(void)
+{
+    if (g_shoot.fric_target_rad_s < SHOOT_FRIC_READY_MIN_RAD_S)
+    {
+        (void)shoot_set_fric_target(&g_shoot, GO_DEFAULT_FRIC_RAD_S);
+    }
+    if (g_shoot.feed_target_rad_s <= 0.0f)
+    {
+        (void)shoot_set_feed_target(&g_shoot, GO_DEFAULT_FEED_RAD_S);
+    }
+}
+
+/** 单发：每次拨盘输出轴前进 45°（8 槽），第一颗之前可自动 arm/等摩擦轮就绪 */
+static void cmd_shot(uint32_t now_ms)
+{
+    if (g_shoot.burst_active)
+    {
+        LOG_W("shot: busy (%u left)", (unsigned)g_shoot.burst_left);
+        return;
+    }
+    if (!ensure_armed(now_ms))
+    {
+        return;
+    }
+    prepare_shot_targets();
+    if (!shoot_schedule_burst(&g_shoot, 1U, 0U))
+    {
+        LOG_W("shot: schedule failed");
+        return;
+    }
+    LOG_I("shot: 1 round queued (fric=%ld feed=%ld mrad/s)",
+          to_milli(g_shoot.fric_target_rad_s),
+          to_milli(g_shoot.feed_target_rad_s));
+}
+
+/** 连发：burst N [间隔ms]；每颗 45°，相邻两颗开始拨送的间隔默认 500 ms */
+static void cmd_burst(const char *arg, uint32_t now_ms)
+{
+    uint32_t count = 0U;
+    uint32_t gap = SHOOT_BURST_DEFAULT_INTERVAL_MS;
+    const char *rest = NULL;
+    const char *tail = NULL;
+
+    if ((arg == NULL) || (!parse_u32(arg, &count, &rest)))
+    {
+        LOG_W("burst: N [ms]");
+        return;
+    }
+    rest = skip_ws((char *)rest);
+    if (*rest != '\0')
+    {
+        if ((!parse_u32(rest, &gap, &tail)) || (*skip_ws((char *)tail) != '\0'))
+        {
+            LOG_W("burst: N [ms]");
+            return;
+        }
+    }
+    if ((count == 0U) || (count > SHOOT_BURST_MAX) ||
+        (gap > SHOOT_BURST_MAX_INTERVAL_MS))
+    {
+        LOG_W("burst: need 1..%u rounds, gap 0..%lu ms",
+              (unsigned)SHOOT_BURST_MAX, (unsigned long)SHOOT_BURST_MAX_INTERVAL_MS);
+        return;
+    }
+    if (g_shoot.burst_active)
+    {
+        LOG_W("burst: busy (%u left)", (unsigned)g_shoot.burst_left);
+        return;
+    }
+    if (!ensure_armed(now_ms))
+    {
+        return;
+    }
+    prepare_shot_targets();
+    if (!shoot_schedule_burst(&g_shoot, (uint16_t)count, gap))
+    {
+        LOG_W("burst: schedule failed");
+        return;
+    }
+    LOG_I("burst: %lu rounds, gap %lu ms queued (45 deg/shot)",
+          (unsigned long)count, (unsigned long)gap);
+}
+
 /**
  * @brief 一键发射：arm（若未使能）→ 目标为 0 时用默认 f20/t1 → fire on
  * @note  同样经过 arm 的健康检查和拨弹互锁；TRIPPED 时必须先 clear。
@@ -717,14 +876,7 @@ static void cmd_go(uint32_t now_ms)
         }
     }
 
-    if (g_shoot.fric_target_rad_s < SHOOT_FRIC_READY_MIN_RAD_S)
-    {
-        (void)shoot_set_fric_target(&g_shoot, GO_DEFAULT_FRIC_RAD_S);
-    }
-    if (g_shoot.feed_target_rad_s <= 0.0f)
-    {
-        (void)shoot_set_feed_target(&g_shoot, GO_DEFAULT_FEED_RAD_S);
-    }
+    prepare_shot_targets();
 
     shoot_set_fire(&g_shoot, true);
     LOG_I("go: fric=%ld feed=%ld mrad/s, fire ON (feeds when wheels ready)",
@@ -761,8 +913,8 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
 
     if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
-        LOG_I("cmd: go|stop|arm|disarm|clear|estop|f <rad/s>|t <rad/s>|fire on|off|stat");
-        LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur");
+        LOG_I("cmd: go|stop|shot|burst N [ms]|arm|disarm|clear|estop|f/t <rad/s>|fire on|off|stat");
+        LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -771,6 +923,14 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     else if ((strcmp(cmd, "go") == 0) || (strcmp(cmd, "shoot") == 0))
     {
         cmd_go(now_ms);
+    }
+    else if (strcmp(cmd, "shot") == 0)
+    {
+        cmd_shot(now_ms);
+    }
+    else if (strcmp(cmd, "burst") == 0)
+    {
+        cmd_burst(arg, now_ms);
     }
     else if (strcmp(cmd, "arm") == 0)
     {

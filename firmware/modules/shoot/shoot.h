@@ -65,7 +65,7 @@ extern "C" {
 
 /** 拨弹盘（输出轴转速） */
 #define SHOOT_FEED_VEL_MAX_RAD_S        3.0f    /**< 目标上限（约 1030 转子 rpm） */
-#define SHOOT_FEED_CURRENT_MAX_A        5.0f    /**< 电流限幅（配置表上限 10 A；4→5A 试带弹顶卡） */
+#define SHOOT_FEED_CURRENT_MAX_A        6.0f    /**< 电流限幅（配置表上限 10 A；5A 仍不动，最后试 6A） */
 #define SHOOT_FEED_ACCEL_RAD_S2         0.5f    /**< 目标斜坡：0→1 约 2 s */
 #define SHOOT_FEED_KP                   0.50f   /**< A / (rad/s) */
 #define SHOOT_FEED_KI                   0.8f    /**< A / (rad/s·s)（原 3.0 振荡，调小） */
@@ -76,7 +76,7 @@ extern "C" {
 #define SHOOT_FEED_STEP_TOL_RAD         0.02f   /**< 到位容差（约 1.1°） */
 #define SHOOT_FEED_STEP_DONE_VEL_RAD_S  0.05f   /**< 到位时还要求速度足够小，避免滑过头 */
 /** 位置步进直接给电流（不再用速度 PI）：前馈驱动 + 按制动距离切换反向刹车 */
-#define SHOOT_FEED_STEP_DRIVE_A         5.0f    /**< 前进驱动电流（A）；4A 偶尔卡，试 5A 能否顶过 */
+#define SHOOT_FEED_STEP_DRIVE_A         6.0f    /**< 前进驱动电流（A）；5A 仍卡，最后试 6A；再不行改机械 */
 #define SHOOT_FEED_STEP_BRAKE_A         2.0f    /**< 反向制动电流（A） */
 #define SHOOT_FEED_STEP_DECEL_RAD_S2    2.0f    /**< 制动距离估计用的减速度（保守值） */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */

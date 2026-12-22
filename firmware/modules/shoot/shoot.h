@@ -76,7 +76,7 @@ extern "C" {
 #define SHOOT_FEED_STEP_TOL_RAD         0.02f   /**< 到位容差（约 1.1°） */
 #define SHOOT_FEED_STEP_DONE_VEL_RAD_S  0.05f   /**< 到位时还要求速度足够小，避免滑过头 */
 /** 位置步进直接给电流（不再用速度 PI）：前馈驱动 + 按制动距离切换反向刹车 */
-#define SHOOT_FEED_STEP_DRIVE_A         2.2f    /**< 前进驱动电流（A） */
+#define SHOOT_FEED_STEP_DRIVE_A         4.0f    /**< 前进驱动电流（A）；2.2A 带弹会卡住，先用满限流 */
 #define SHOOT_FEED_STEP_BRAKE_A         2.0f    /**< 反向制动电流（A） */
 #define SHOOT_FEED_STEP_DECEL_RAD_S2    2.0f    /**< 制动距离估计用的减速度（保守值） */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */

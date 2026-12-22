@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "board.h"
@@ -181,6 +182,7 @@ static void app_can_dbg_tick(uint32_t now_ms)
 #define SHOOT_TEMP_LIMIT_C      80.0f   /**< 过温保护阈值 */
 #define SHOOT_MOTOR_COUNT       3U
 #define CMD_LINE_MAX            40U
+#define TLM_PERIOD_MS           20U     /**< 50 Hz VOFA FireWater 遥测 */
 
 #define TRIP_USER     (1UL << 0)   /**< 串口 estop */
 #define TRIP_OFFLINE  (1UL << 1)   /**< 从未收到反馈 / 反馈超时 */
@@ -209,6 +211,10 @@ static bool     s_ctrl_have_last = false;
 static char    s_cmd_line[CMD_LINE_MAX];
 static uint8_t s_cmd_len = 0U;
 static bool    s_cmd_overflow = false;
+
+static char     s_tlm_buf[192];
+static uint32_t s_tlm_last_ms = 0U;
+static bool     s_tlm_started = false;
 
 static const char *safety_state_str(uint32_t state)
 {
@@ -467,6 +473,57 @@ static float motor_temp_or_zero(uint8_t i)
     return (s_shoot_motors[i] != NULL) ? s_shoot_motors[i]->state.temp_c : 0.0f;
 }
 
+static float motor_cur_or_zero(uint8_t i)
+{
+    return (s_shoot_motors[i] != NULL) ? s_shoot_motors[i]->state.current_a : 0.0f;
+}
+
+/**
+ * @brief 50 Hz 原始 CSV 遥测（VOFA FireWater：逗号分隔、\n 结尾、无日志前缀）
+ * @note  顺序：ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,
+ *        fTgt,fRamp,fVel,fOut,fCur（速度 mrad/s，电流 mA，温度 ℃）
+ *        非阻塞写入 UART 环形缓冲；满了整条丢弃，不影响控制周期。
+ */
+static void app_telemetry_tick(uint32_t now_ms)
+{
+    int n;
+
+    if (s_tlm_started && ((uint32_t)(now_ms - s_tlm_last_ms) < TLM_PERIOD_MS))
+    {
+        return;
+    }
+    s_tlm_started = true;
+    s_tlm_last_ms = now_ms;
+
+    n = snprintf(s_tlm_buf, sizeof(s_tlm_buf),
+                 "%lu,%lu,%u,%u,%u,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                 (unsigned long)now_ms,
+                 (unsigned long)g_safety_state,
+                 (unsigned)g_shoot.fire_request,
+                 (unsigned)g_shoot.feeding,
+                 (unsigned)shoot_fric_ready(&g_shoot),
+                 to_milli(g_shoot.fric_target_rad_s),
+                 to_milli(g_shoot.fric_ramp_rad_s),
+                 to_milli(motor_vel_or_zero(0U)),
+                 to_milli(motor_vel_or_zero(1U)),
+                 to_milli(g_shoot.out_fric_l_a),
+                 to_milli(g_shoot.out_fric_r_a),
+                 to_milli(motor_cur_or_zero(0U)),
+                 to_milli(motor_cur_or_zero(1U)),
+                 (long)(motor_temp_or_zero(0U) + 0.5f),
+                 (long)(motor_temp_or_zero(1U) + 0.5f),
+                 to_milli(g_shoot.feed_target_rad_s),
+                 to_milli(g_shoot.feed_ramp_rad_s),
+                 to_milli(motor_vel_or_zero(2U)),
+                 to_milli(g_shoot.out_feed_a),
+                 to_milli(motor_cur_or_zero(2U)));
+
+    if (n > 0)
+    {
+        (void)uart_debug_write((const uint8_t *)s_tlm_buf, (uint16_t)n, 0U);
+    }
+}
+
 static void cmd_stat(void)
 {
     LOG_I("stat: %s reasons=0x%lX ticks=%lu",
@@ -659,6 +716,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
         LOG_I("cmd: arm|disarm|clear|estop|f <rad/s>|t <rad/s>|fire on|off|stat");
+        LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -794,6 +852,8 @@ void app_init(void)
     s_ctrl_have_last = false;
     s_cmd_len = 0U;
     s_cmd_overflow = false;
+    s_tlm_last_ms = 0U;
+    s_tlm_started = false;
     LOG_I("safety: S3 DISARMED (zero output); type help on UART");
 
 #if (APP_CAN_DEBUG == 1)
@@ -843,6 +903,8 @@ void app_run(void)
         s_ctrl_last_ms = now_ms;
         control_step(gap > CTRL_MAX_GAP_MS);
     }
+
+    app_telemetry_tick(now_ms);
 
     uart_debug_poll();
 }

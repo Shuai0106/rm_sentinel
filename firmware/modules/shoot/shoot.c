@@ -141,6 +141,9 @@ void shoot_set_fire(shoot_t *s, bool on)
     s->burst_left = 0U;
     s->burst_has_started = false;
     s->step_active = false;
+    s->jam_reverse_active = false;
+    s->jam_retries_left = 0U;
+    s->step_forward_target_rad = 0.0f;
     s->feed_ramp_rad_s = 0.0f;
     pid_reset(&s->pid_feed);
     s->manual_current_active = false;
@@ -167,6 +170,9 @@ bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms)
     s->last_step_start_ms = 0U;
     s->step_active        = false;
     s->step_target_rad    = 0.0f;
+    s->jam_reverse_active = false;
+    s->step_forward_target_rad = 0.0f;
+    s->jam_retries_left   = 0U;
     s->fire_request       = true;
     s->feed_ramp_rad_s    = 0.0f;
     s->manual_current_active = false;
@@ -202,6 +208,20 @@ bool shoot_set_manual_current(shoot_t *s, float amps)
         pid_reset(&s->pid_feed);
     }
 
+    return true;
+}
+
+bool shoot_try_jam_recover(shoot_t *s)
+{
+    if ((s == NULL) || (!s->burst_active) || (!s->step_active) ||
+        (s->feed == NULL) || s->jam_reverse_active || (s->jam_retries_left == 0U))
+    {
+        return false;
+    }
+
+    s->jam_retries_left--;
+    s->jam_reverse_active = true;
+    s->step_target_rad = s->feed->state.pos_rad - SHOOT_FEED_JAM_BACK_RAD;
     return true;
 }
 
@@ -323,6 +343,9 @@ bool shoot_update(shoot_t *s, uint32_t now_ms)
                     s->burst_has_started = true;
                     s->last_step_start_ms = now_ms;
                     s->burst_left--;
+                    s->step_forward_target_rad = s->step_target_rad;
+                    s->jam_reverse_active = false;
+                    s->jam_retries_left = (uint8_t)SHOOT_FEED_JAM_RETRIES;
                     s->feed_ramp_rad_s = 0.0f;
                     pid_reset(&s->pid_feed);
                 }
@@ -336,10 +359,20 @@ bool shoot_update(shoot_t *s, uint32_t now_ms)
                     (fabsf(vf) < SHOOT_FEED_STEP_DONE_VEL_RAD_S))
                 {
                     /* 到位且基本停稳：结束这一颗 */
-                    s->step_active = false;
                     s->feed_ramp_rad_s = 0.0f;
                     pid_reset(&s->pid_feed);
                     out_f = 0.0f;
+
+                    if (s->jam_reverse_active)
+                    {
+                        /* 自动反转退卡到位：回到这颗原来的前进目标，继续拨 */
+                        s->jam_reverse_active = false;
+                        s->step_target_rad = s->step_forward_target_rad;
+                    }
+                    else
+                    {
+                        s->step_active = false;
+                    }
                 }
                 else if (err > SHOOT_FEED_STEP_TOL_RAD)
                 {

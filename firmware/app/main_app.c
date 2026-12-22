@@ -369,7 +369,14 @@ static void control_step(bool late)
                 if (s_feed_stall_ms >= SHOOT_FEED_STALL_MS)
                 {
                     s_feed_stall_ms = 0U;
-                    safety_trip(TRIP_STALL);
+                    if (shoot_try_jam_recover(&g_shoot))
+                    {
+                        LOG_W("shoot: feed stall -> auto reverse/retry");
+                    }
+                    else
+                    {
+                        safety_trip(TRIP_STALL);
+                    }
                 }
             }
             else

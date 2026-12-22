@@ -81,6 +81,8 @@ extern "C" {
 #define SHOOT_FEED_STEP_DECEL_RAD_S2    2.0f    /**< 制动距离估计用的减速度（保守值） */
 #define SHOOT_FEED_UNJAM_A              3.0f    /**< unjam 反转退弹电流（A，负向） */
 #define SHOOT_FEED_UNJAM_MS             300U    /**< unjam 反转持续时间（ms），到点自动停 */
+#define SHOOT_FEED_JAM_BACK_RAD         (SHOOT_FEED_STEP_RAD * 0.5f) /**< 卡弹自动反转半槽=22.5° */
+#define SHOOT_FEED_JAM_RETRIES          2U      /**< 每颗最多自动反转重试次数，之后 TRIP_STALL */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */
 #define SHOOT_BURST_MAX                 100U    /**< 一次最多 N 发 */
 #define SHOOT_BURST_MAX_INTERVAL_MS     60000U
@@ -116,6 +118,9 @@ typedef struct
     bool     burst_has_started;  /**< 本次序列是否已开始过第一颗 */
     bool     step_active;        /**< 当前一颗正在走到目标位置 */
     float    step_target_rad;    /**< 当前颗的目标绝对位置（输出轴） */
+    bool     jam_reverse_active; /**< 正在自动反转退卡 */
+    float    step_forward_target_rad; /**< 当前颗的原始前进目标 */
+    uint8_t  jam_retries_left;   /**< 本颗剩余自动重试次数 */
     /* 拨弹开环电流调试（feedc，仅 ARMED 时） */
     bool     manual_current_active;
     float    manual_current_a;
@@ -175,6 +180,12 @@ bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms);
  * @note 会取消连续/单发/连发，不改摩擦轮目标；0 关闭。
  */
 bool shoot_set_manual_current(shoot_t *s, float amps);
+
+/**
+ * @brief 单发/连发某颗卡住时：请求反转半槽后继续向原目标拨（自动排卡）
+ * @return true 已进入反转重试；false 不可重试（非位置步进/正在反转/次数用完）→ 调用方应 TRIP_STALL
+ */
+bool shoot_try_jam_recover(shoot_t *s);
 
 /**
  * @brief 两摩擦轮是否达到“就绪”门槛（带拨弹回差）

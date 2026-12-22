@@ -25,7 +25,7 @@
   ******************************************************************************
   */
 #ifndef MODULES_MOTOR_MOTOR_MGR_H
-#define MODULES_MOTOR_MGR_H
+#define MODULES_MOTOR_MOTOR_MGR_H
 
 #include <stdint.h>
 #include <stdbool.h>

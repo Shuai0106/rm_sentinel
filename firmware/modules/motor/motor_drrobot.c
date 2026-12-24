@@ -12,7 +12,6 @@
 
 #define DR_CMD_SYSTEM               0x08U
 #define DR_CMD_SET_ANGLE_MODE0      0x19U
-#define DR_CMD_SET_ANGLE_MODE2      0x1BU
 #define DR_CMD_READ_PROPERTY        0x1EU
 #define DR_CMD_WRITE_PROPERTY       0x1FU
 
@@ -117,25 +116,7 @@ static bool dr_send_set_angle(motor_t *m, float angle_deg)
     /* 字节 0..3：目标角度（float32，单位度，小端） */
     dr_pack_f32(&data[0], angle_deg);
 
-    /* mode2 前馈：字节4..5 = 速度前馈 int16(r/min*100)，字节6..7 = 力矩前馈 int16(Nm*100).
-     * mode0 的 speed 按官方注无效；有前馈时切 mode2 (cmd 0x1B) 才真正加转速前馈。
-     * 官方 SDK: presetAngle mode2 -> cmd=0x1B, pack "f s16 s16" {angle, speed/0.01, torque/0.01}. */
-    if (isfinite(m->dr_ff_speed_rpm) && (fabsf(m->dr_ff_speed_rpm) > 0.005f))
-    {
-        float raw_f = m->dr_ff_speed_rpm / 0.01f;
-        int32_t raw = (int32_t)(raw_f >= 0.0f ? raw_f + 0.5f : raw_f - 0.5f);
-        if (raw > 32767) raw = 32767;
-        if (raw < -32768) raw = -32768;
-        data[4] = (uint8_t)(raw & 0xFF);
-        data[5] = (uint8_t)((raw >> 8) & 0xFF);
-        data[6] = 0U;   /* torque feedforward = 0 Nm */
-        data[7] = 0U;
-        return s_tx(m->can_bus,
-                    (uint16_t)(m->ctrl_id | DR_CMD_SET_ANGLE_MODE2),
-                    data, 8U);
-    }
-
-    /* 无前馈：保持原来的 mode0 轨迹跟踪（字节4..5=0, 字节6..7=滤波带宽） */
+    /* 字节 4..5：目标转速（r/min * 100），mode=0 时不起作用 */
     data[4] = 0U;
     data[5] = 0U;
 
@@ -157,16 +138,6 @@ static bool dr_send_set_angle(motor_t *m, float angle_deg)
     return s_tx(m->can_bus,
                 (uint16_t)(m->ctrl_id | DR_CMD_SET_ANGLE_MODE0),
                 data, 8U);
-}
-
-bool motor_drrobot_set_ff_speed(motor_t *m, float rpm)
-{
-    if ((m == NULL) || (!isfinite(rpm)))
-    {
-        return false;
-    }
-    m->dr_ff_speed_rpm = rpm;
-    return true;
 }
 
 static bool dr_send_system_order(motor_t *m, uint8_t order_num)

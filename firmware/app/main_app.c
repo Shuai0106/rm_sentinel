@@ -603,7 +603,6 @@ static bool s2_pitch_stop(const char *why)
     if (s_gimbal_pitch != NULL)
     {
         (void)motor_drrobot_estop(s_gimbal_pitch);
-        (void)motor_drrobot_set_ff_speed(s_gimbal_pitch, 0.0f);
     }
     s_s2_pitch.active = false;
     s_s2_pitch.recovering = false;
@@ -1224,21 +1223,12 @@ static void gimbal_tick(uint32_t now_ms)
             float actual_deg =
                 (s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG;
             float err_deg;
-            float ff_rpm = 0.0f;
 
             s_s2_pitch.ramp_deg = ramp_limit(s_s2_pitch.ramp_deg,
                                              s_s2_pitch.target_deg,
                                              S2_PITCH_RAMP_DEG_PER_TICK,
                                              S2_PITCH_RAMP_DEG_PER_TICK);
             err_deg = fabsf(s_s2_pitch.ramp_deg - actual_deg);
-            /* PITCH 运动会诱发内部位置环约20Hz锯齿（30°/s时perr±0.8deg）。
-             * 大然 mode2(0x1B)支持速度前馈：斜坡移动时给目标速度(deg/s /6 = r/min)。 */
-            if (fabsf(s_s2_pitch.ramp_deg - s_s2_pitch.target_deg) > 0.01f)
-            {
-                float dir = (s_s2_pitch.target_deg > s_s2_pitch.ramp_deg) ? 1.0f : -1.0f;
-                ff_rpm = dir * S2_PITCH_RAMP_DEG_S / 6.0f;
-            }
-            (void)motor_drrobot_set_ff_speed(s_gimbal_pitch, ff_rpm);
 
             if ((!motor_set(s_gimbal_pitch,
                             s_s2_pitch.zero_rad +

@@ -432,8 +432,10 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TICK_MS                  2U
 #define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
-#define S2_RAMP_DEG_S               8.0f
-#define S2_RAMP_DEG_PER_TICK        (S2_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
+#define S2_PITCH_RAMP_DEG_S         20.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
+#define S2_YAW_RAMP_DEG_S           12.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
+#define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
+#define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          90.0f
 #define S2_YAW_LIMIT_DEG            3600.0f   /* 滑环无限制；软件防失控上限 ±10 圈 */
 #define S2_PITCH_RECOVER_MS         250U
@@ -1177,8 +1179,8 @@ static void gimbal_tick(uint32_t now_ms)
 
             s_s2_pitch.ramp_deg = ramp_limit(s_s2_pitch.ramp_deg,
                                              s_s2_pitch.target_deg,
-                                             S2_RAMP_DEG_PER_TICK,
-                                             S2_RAMP_DEG_PER_TICK);
+                                             S2_PITCH_RAMP_DEG_PER_TICK,
+                                             S2_PITCH_RAMP_DEG_PER_TICK);
             err_deg = fabsf(s_s2_pitch.ramp_deg - actual_deg);
 
             if ((!motor_set(s_gimbal_pitch,
@@ -1228,8 +1230,8 @@ static void gimbal_tick(uint32_t now_ms)
 
                 s_s2_yaw.ramp_deg = ramp_limit(s_s2_yaw.ramp_deg,
                                                s_s2_yaw.target_deg,
-                                               S2_RAMP_DEG_PER_TICK,
-                                               S2_RAMP_DEG_PER_TICK);
+                                               S2_YAW_RAMP_DEG_PER_TICK,
+                                               S2_YAW_RAMP_DEG_PER_TICK);
                 ramping = (fabsf(s_s2_yaw.ramp_deg - s_s2_yaw.target_deg) > 0.01f);
                 perr_rad = (s_s2_yaw.zero_rad +
                             s_s2_yaw.ramp_deg * S2_DEG_TO_RAD) -

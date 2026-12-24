@@ -432,6 +432,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TICK_MS                  2U
 #define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
+#define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
 #define S2_PITCH_RAMP_DEG_S         20.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
 #define S2_YAW_RAMP_DEG_S           12.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
@@ -496,6 +497,8 @@ static motor_t         *s_gimbal_pitch = NULL;
 static motor_t         *s_gimbal_yaw   = NULL;
 static s2_pitch_ctrl_t  s_s2_pitch;
 static s2_yaw_ctrl_t    s_s2_yaw;
+static uint32_t         s_s2_pitch_over_temp_ms = 0U;
+static uint32_t         s_s2_yaw_over_temp_ms = 0U;
 static uint32_t         s_gimbal_last_ms = 0U;
 static bool             s_gimbal_have_last = false;
 static bool             s_world_zero_valid = false;
@@ -553,7 +556,35 @@ static const char *s2_axis_problem(const motor_t *m)
     }
     if (m->state.temp_c >= S2_TEMP_LIMIT_C)
     {
-        return "over temp";
+        uint32_t *tp = NULL;
+        if (m == s_gimbal_pitch)
+        {
+            tp = &s_s2_pitch_over_temp_ms;
+        }
+        else if (m == s_gimbal_yaw)
+        {
+            tp = &s_s2_yaw_over_temp_ms;
+        }
+        if (tp == NULL)
+        {
+            return "over temp";
+        }
+        if (*tp < S2_TEMP_TRIP_MS)
+        {
+            *tp += S2_TICK_MS;
+        }
+        if (*tp >= S2_TEMP_TRIP_MS)
+        {
+            return "over temp";
+        }
+    }
+    else if (m == s_gimbal_pitch)
+    {
+        s_s2_pitch_over_temp_ms = 0U;
+    }
+    else if (m == s_gimbal_yaw)
+    {
+        s_s2_yaw_over_temp_ms = 0U;
     }
     return NULL;
 }

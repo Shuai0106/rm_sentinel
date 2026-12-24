@@ -433,8 +433,8 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
-#define S2_PITCH_RAMP_DEG_S         20.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
-#define S2_YAW_RAMP_DEG_S           12.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
+#define S2_PITCH_RAMP_DEG_S         30.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
+#define S2_YAW_RAMP_DEG_S           20.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          90.0f
@@ -445,20 +445,19 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_ERR_DEG         12.0f
 #define S2_YAW_RAMP_ERR_MS          1000U  /* 12°/s 提速后起步瞬时滞后会 >12° 约0.5s 后开始回落；500ms 会误停，改1s */
 
-/* VOFA 录波结论：
- * - 比例增益高（012e38a、505c8c3）-> 46Hz 极限环；低增益（bbf50b9）-> 推不动。
- * - 用户澄清 0A 后的 ypos 突变是手拨，不能当重力证据；但 -8°过冲 / +70°、-102°不够
- *   说明角度相关负载仍存在，重力前馈 -0.20*sin(yaw) 保留。
- * - 低 Kp（1.5/0.3）防止振荡；本轮提高积分 Ki 0.05->0.8（限幅0.4A）让积分补足未知负载，
- *   在到位前不因 FF/重力误差而 follow err；斜坡摩擦 FF0.05A。 */
-#define S2_YAW_POS_KP               1.5f
-#define S2_YAW_VEL_MAX_RAD_S        0.35f
-#define S2_YAW_VEL_KP               0.3f
+/* 2026-12-24 22:33 成功录波（0fd628f，位置窗口估速，12°/s）：yerr max10.1deg、ycmd max308mA、
+ * yint max95mA，稳但慢。位置窗口估速已替代 GM6020 的1rpm量化反馈；
+ * 第一步提速：Kp_pos 1.5->3.0、Kp_vel 0.3->0.6、vmax0.35->0.6rad/s（34deg/s）、
+ * YAW斜坡12->20deg/s（所需跟随lag≈6.7deg<12）；PITCH斜坡20->30deg/s。
+ * 限流仍1.0A、Ki0.8/积分限幅0.4A、重力FF0.20A、斜坡FF0.05A不变。 */
+#define S2_YAW_POS_KP               3.0f
+#define S2_YAW_VEL_MAX_RAD_S        0.6f
+#define S2_YAW_VEL_KP               0.6f
 #define S2_YAW_VEL_KI               0.8f
 #define S2_YAW_CUR_MAX_A            1.0f
 #define S2_YAW_INTEGRAL_MAX_A       0.4f
 #define S2_YAW_GRAV_A               0.20f   /* 重力前馈：I = -GRAV_A*sin(yaw_rel)；后倾12°带来的随角度变化的重力力矩 */
-#define S2_YAW_FF_A                 0.05f   /* 8deg/s 斜坡摩擦前馈（在重力前馈之上的小量） */
+#define S2_YAW_FF_A                 0.05f   /* 斜坡摩擦前馈（在重力前馈之上的小量） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 #define S2_YAW_VEL_HIST_N           25U     /* 位置窗口估速：25个2ms采样，跨度48ms；分辨率≈0.9deg/s */

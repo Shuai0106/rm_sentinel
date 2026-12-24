@@ -916,9 +916,12 @@ static void s2_restore_zero_task(void)
         s_restore_pending = false;
         return;
     }
+    /* 必须用与 set_target 相同的就绪判据（primed/online/pos/vel/temp都有效）：
+     * 之前只查 primed+pos，导致上电自动保持只启动了YAW，s2_pitch_set_target 返回 bad data，
+     * PITCH不再出力，YAW拖着重负载跑→follow err。等两轴都 ready 再一起开始保持。 */
     if ((!s_gimbal_pitch->state.primed) || (!s_gimbal_yaw->state.primed) ||
-        (!isfinite(s_gimbal_pitch->state.pos_rad)) ||
-        (!isfinite(s_gimbal_yaw->state.pos_rad)))
+        (s2_axis_problem(s_gimbal_pitch) != NULL) ||
+        (s2_axis_problem(s_gimbal_yaw) != NULL))
     {
         return;
     }
@@ -1137,7 +1140,11 @@ static void cmd_aim(char *arg, uint32_t now_ms)
 
     if (s2_yaw_set_target(yaw_joint_deg))
     {
-        (void)s2_pitch_set_target(pitch_joint_deg, now_ms);
+        if (!s2_pitch_set_target(pitch_joint_deg, now_ms))
+        {
+            /* 不要只启动YAW：PITCH没出力会让上部机构压在小YAW上，YAW会拖不动/抖 */
+            (void)s2_yaw_stop("aim: pitch not ready");
+        }
     }
 }
 

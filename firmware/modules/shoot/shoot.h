@@ -121,6 +121,9 @@ typedef struct
     bool     jam_reverse_active; /**< 正在自动反转退卡 */
     float    step_forward_target_rad; /**< 当前颗的原始前进目标 */
     uint8_t  jam_retries_left;   /**< 本颗剩余自动重试次数 */
+    bool     cont_recover_active;     /**< 连续拨弹卡住后正在反转半/整槽 */
+    float    cont_recover_target_rad; /**< 连续拨弹反转的目标位置 */
+    uint8_t  cont_jam_retries_left;   /**< 本次连续发射剩余自动重试次数 */
     /* 拨弹开环电流调试（feedc，仅 ARMED 时） */
     bool     manual_current_active;
     float    manual_current_a;
@@ -182,8 +185,8 @@ bool shoot_schedule_burst(shoot_t *s, uint16_t count, uint32_t interval_ms);
 bool shoot_set_manual_current(shoot_t *s, float amps);
 
 /**
- * @brief 单发/连发某颗卡住时：请求反转半槽后继续向原目标拨（自动排卡）
- * @return true 已进入反转重试；false 不可重试（非位置步进/正在反转/次数用完）→ 调用方应 TRIP_STALL
+ * @brief 卡住时请求自动反转（单发/连发步进，或连续速度模式）
+ * @return true 已进入反转重试；false 不可重试（手动模式/正在反转/次数用完）→ 调用方应 TRIP_STALL
  */
 bool shoot_try_jam_recover(shoot_t *s);
 

@@ -442,16 +442,18 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_ERR_DEG         12.0f
 #define S2_YAW_RAMP_ERR_MS          500U
 
-/* VOFA 录波结论：012e38a 增益翻倍+低通时 YAW 0.65s 失稳；505c8c3 增益回退仍 4.2s 失稳；
- * 56cabce 降积分后仍失稳 -> 比例增益过大；bbf50b9 增益减半+FF0.10 后 YAW 被重力/摩擦卡住不动
- * （0A 时自由下滑、ypos 从 -67° 掉到 -84°/s；225mA 仍撑不住）。
- * 由 56cabce 稳定段 ycmd≈0.09A 和角度关系拟合出重力项约 -0.20*sin(yaw) A；
- * 现在加常驻重力前馈（不是只在斜坡），斜坡摩擦前馈改小到 0.05A，比例增益保持 bbf50b9。 */
+/* VOFA 录波结论：
+ * - 比例增益高（012e38a、505c8c3）-> 46Hz 极限环；低增益（bbf50b9）-> 推不动。
+ * - 用户澄清 0A 后的 ypos 突变是手拨，不能当重力证据；但 -8°过冲 / +70°、-102°不够
+ *   说明角度相关负载仍存在，重力前馈 -0.20*sin(yaw) 保留。
+ * - 低 Kp（1.5/0.3）防止振荡；本轮提高积分 Ki 0.05->0.8（限幅0.4A）让积分补足未知负载，
+ *   在到位前不因 FF/重力误差而 follow err；斜坡摩擦 FF0.05A。 */
 #define S2_YAW_POS_KP               1.5f
 #define S2_YAW_VEL_MAX_RAD_S        0.35f
 #define S2_YAW_VEL_KP               0.3f
-#define S2_YAW_VEL_KI               0.05f
+#define S2_YAW_VEL_KI               0.8f
 #define S2_YAW_CUR_MAX_A            1.0f
+#define S2_YAW_INTEGRAL_MAX_A       0.4f
 #define S2_YAW_GRAV_A               0.20f   /* 重力前馈：I = -GRAV_A*sin(yaw_rel)；后倾12°带来的随角度变化的重力力矩 */
 #define S2_YAW_FF_A                 0.05f   /* 8deg/s 斜坡摩擦前馈（在重力前馈之上的小量） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
@@ -2169,7 +2171,7 @@ void app_init(void)
         yaw_cfg.kd            = 0.0f;
         yaw_cfg.out_min       = -S2_YAW_CUR_MAX_A;
         yaw_cfg.out_max       =  S2_YAW_CUR_MAX_A;
-        yaw_cfg.integral_limit = S2_YAW_CUR_MAX_A * 0.5f;
+        yaw_cfg.integral_limit = S2_YAW_INTEGRAL_MAX_A;
         yaw_cfg.deadband      = S2_YAW_VEL_DEADBAND_RAD_S;
         yaw_cfg.dt            = ((float)S2_TICK_MS / 1000.0f);
         if (!pid_init(&s_s2_yaw.vel_pid, &yaw_cfg))

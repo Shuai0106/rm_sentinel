@@ -419,7 +419,8 @@ static bool ctrl_recent(uint32_t now_ms)
  *  小 YAW：GM6020 0x1FE 电流模式，外部 位置P -> 速度PI -> 电流（初始 ±0.6A），
  *         2 ms 一帧；停 = 0A（只要发过 0x1FE，就持续发 0A 帧，避免残留指令）。
  *  倾角补偿（2026-12-24 确认）：小 YAW 轴在前后平面内向后倾 β=12°，
- *  gzero 把当前（前向+水平）姿态记为世界零位；aim <yaw> <pitch> 按
+ *  gzero 把当前（前向+水平）姿态记为世界零位并写入 Flash；上电自动恢复；
+ *  aim <yaw> <pitch> 按
  *  v'=R_y(β)v 反算 yaw 关节角 / PITCH 关节角。PITCH=0 的机械零位按
  *  大然自身反馈，gzero 之后以水平姿态为零。
  * ========================================================================== */
@@ -479,6 +480,27 @@ static s2_yaw_ctrl_t    s_s2_yaw;
 static uint32_t         s_gimbal_last_ms = 0U;
 static bool             s_gimbal_have_last = false;
 static bool             s_world_zero_valid = false;
+
+/* gzero 的世界零位存到内部 Flash 最后 128 KB 扇区（sector 11，地址 0x080E0000）；
+ * 上电后用 GM6020 单圈绝对 raw 与大然绝对角恢复零位，不用每次重新标定。
+ * 该扇区不参与链接，代码当前约 55 KB，远小于 0xE0000。 */
+#define S2_CAL_ADDR                 0x080E0000UL
+#define S2_CAL_MAGIC                0x53324341UL   /* "S2CA" */
+#define S2_CAL_VERSION              1U
+#define S2_YAW_ENC_COUNTS           8192.0f
+
+typedef struct
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pitch_zero_bits;   /* float：gzero 时大然 pos_rad（绝对角） */
+    uint32_t yaw_zero_raw;      /* GM6020 原始编码器 0..8191 */
+    uint32_t checksum;
+} s2_cal_record_t;
+
+static bool     s_restore_pending = false;
+static float    s_saved_pitch_zero_rad = 0.0f;
+static uint32_t s_saved_yaw_zero_raw = 0U;
 
 static bool parse_float_value(const char *s, float *out);
 
@@ -711,15 +733,196 @@ static bool parse_two_floats(char *s, float *a, float *b)
     return parse_float_value(first, a) && parse_float_value(p, b);
 }
 
+static uint32_t s2_float_to_bits(float f)
+{
+    uint32_t u;
+
+    (void)memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static float s2_bits_to_float(uint32_t u)
+{
+    float f;
+
+    (void)memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static uint32_t s2_cal_checksum(uint32_t magic, uint32_t version,
+                                uint32_t pitch_bits, uint32_t yaw_raw)
+{
+    return 0xA5C35A3CUL ^ magic ^ version ^ pitch_bits ^ yaw_raw;
+}
+
+static bool s2_cal_load(float *pitch_zero_rad, uint16_t *yaw_zero_raw)
+{
+    s2_cal_record_t rec;
+    float           pz;
+
+    if ((pitch_zero_rad == NULL) || (yaw_zero_raw == NULL))
+    {
+        return false;
+    }
+    (void)memcpy(&rec, (const void *)S2_CAL_ADDR, sizeof(rec));
+    if ((rec.magic != S2_CAL_MAGIC) || (rec.version != S2_CAL_VERSION) ||
+        (rec.yaw_zero_raw >= 8192U) ||
+        (rec.checksum != s2_cal_checksum(rec.magic, rec.version,
+                                         rec.pitch_zero_bits, rec.yaw_zero_raw)))
+    {
+        return false;
+    }
+    pz = s2_bits_to_float(rec.pitch_zero_bits);
+    if ((!isfinite(pz)) || (fabsf(pz) > 12.7f))
+    {
+        return false;
+    }
+    *pitch_zero_rad = pz;
+    *yaw_zero_raw = (uint16_t)rec.yaw_zero_raw;
+    return true;
+}
+
+static bool s2_cal_save(float pitch_zero_rad, uint32_t yaw_zero_raw)
+{
+    s2_cal_record_t rec;
+    s2_cal_record_t rd;
+    FLASH_EraseInitTypeDef erase;
+    uint32_t sector_error = 0U;
+    uint32_t i;
+    HAL_StatusTypeDef st;
+
+    if ((!isfinite(pitch_zero_rad)) || (yaw_zero_raw >= 8192U))
+    {
+        return false;
+    }
+    (void)memset(&rec, 0, sizeof(rec));
+    rec.magic = S2_CAL_MAGIC;
+    rec.version = S2_CAL_VERSION;
+    rec.pitch_zero_bits = s2_float_to_bits(pitch_zero_rad);
+    rec.yaw_zero_raw = yaw_zero_raw;
+    rec.checksum = s2_cal_checksum(rec.magic, rec.version,
+                                   rec.pitch_zero_bits, rec.yaw_zero_raw);
+
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
+                           FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+    erase.TypeErase = FLASH_TYPEERASE_SECTORS;
+    erase.Banks = FLASH_BANK_1;
+    erase.Sector = FLASH_SECTOR_11;
+    erase.NbSectors = 1U;
+    erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+    st = HAL_FLASHEx_Erase(&erase, &sector_error);
+    if (st == HAL_OK)
+    {
+        for (i = 0U; i < (uint32_t)(sizeof(rec) / sizeof(uint32_t)); i++)
+        {
+            uint32_t word;
+
+            (void)memcpy(&word,
+                         ((const uint8_t *)&rec) + (i * sizeof(uint32_t)),
+                         sizeof(word));
+            if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                  S2_CAL_ADDR + (i * sizeof(uint32_t)),
+                                  (uint64_t)word) != HAL_OK)
+            {
+                st = HAL_ERROR;
+                break;
+            }
+        }
+    }
+    HAL_FLASH_Lock();
+
+    if (st != HAL_OK)
+    {
+        return false;
+    }
+    (void)memcpy(&rd, (const void *)S2_CAL_ADDR, sizeof(rd));
+    return (memcmp(&rd, &rec, sizeof(rec)) == 0);
+}
+
+/**
+ * @brief Flash 零位恢复：等两轴反馈到后，用保存的 PITCH 绝对角与 YAW raw 算 zero_rad
+ */
+static void s2_restore_zero_task(void)
+{
+    float d_pitch;
+    float raw_diff_rad;
+
+    if (!s_restore_pending)
+    {
+        return;
+    }
+    if ((s_gimbal_pitch == NULL) || (s_gimbal_yaw == NULL))
+    {
+        s_restore_pending = false;
+        return;
+    }
+    if ((!s_gimbal_pitch->state.primed) || (!s_gimbal_yaw->state.primed) ||
+        (!isfinite(s_gimbal_pitch->state.pos_rad)) ||
+        (!isfinite(s_gimbal_yaw->state.pos_rad)))
+    {
+        return;
+    }
+
+    /* PITCH：大然反馈为驱动器的绝对角；按最短 2π 差对齐（行程 ±90° 内无歧义） */
+    d_pitch = s_gimbal_pitch->state.pos_rad - s_saved_pitch_zero_rad;
+    while (d_pitch > S2_PI)
+    {
+        d_pitch -= S2_TWO_PI;
+    }
+    while (d_pitch < -S2_PI)
+    {
+        d_pitch += S2_TWO_PI;
+    }
+    s_s2_pitch.zero_rad = s_gimbal_pitch->state.pos_rad - d_pitch;
+    s_s2_pitch.zero_valid = true;
+    s_s2_pitch.target_deg = 0.0f;
+    s_s2_pitch.ramp_deg = 0.0f;
+    s_s2_pitch.follow_err_ms = 0U;
+
+    /* YAW：GM6020 单圈绝对 raw（0..8191）恢复方向；多圈/滑环只用到 mod 360 */
+    raw_diff_rad = (float)((int32_t)s_gimbal_yaw->state.raw_pos -
+                           (int32_t)s_saved_yaw_zero_raw) *
+                   (S2_TWO_PI / S2_YAW_ENC_COUNTS);
+    while (raw_diff_rad > S2_PI)
+    {
+        raw_diff_rad -= S2_TWO_PI;
+    }
+    while (raw_diff_rad < -S2_PI)
+    {
+        raw_diff_rad += S2_TWO_PI;
+    }
+    s_s2_yaw.zero_rad = s_gimbal_yaw->state.pos_rad -
+                        (s_gimbal_yaw->dir * raw_diff_rad /
+                         s_gimbal_yaw->gear_ratio);
+    s_s2_yaw.zero_valid = true;
+    s_s2_yaw.target_deg = 0.0f;
+    s_s2_yaw.ramp_deg = 0.0f;
+    s_s2_yaw.follow_err_ms = 0U;
+    pid_reset(&s_s2_yaw.vel_pid);
+
+    s_world_zero_valid = true;
+    s_restore_pending = false;
+    LOG_I("gzero: restored flash zero (p=%ld y=%ld mrad)",
+          to_milli(s_s2_pitch.zero_rad), to_milli(s_s2_yaw.zero_rad));
+}
+
 /**
  * @brief 标定“世界零位”：当前小 YAW 指向机器人正前方、PITCH 使枪管/相机水平
- * @note  当前反馈位置记为两轴零位；若轴正在 RUN，则目标立即设为当前姿态（保持）。
+ * @note  当前反馈位置记为两轴零位，同时存 Flash（上电自动恢复）。写 Flash 前
+ *        会停两轴且要求 shoot 非 ARMED（Flash 擦写阻塞主循环约 1 s）。
  *        12° 倾角补偿由 aim 命令在关节角计算里处理。
  */
 static void cmd_gzero(void)
 {
     const char *problem;
+    uint32_t yaw_raw;
 
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        LOG_W("gzero: shoot ARMED, send stop/disarm first");
+        return;
+    }
     problem = s2_axis_problem(s_gimbal_pitch);
     if (problem != NULL)
     {
@@ -732,6 +935,15 @@ static void cmd_gzero(void)
         LOG_W("gzero: yaw not ready (%s)", problem);
         return;
     }
+    yaw_raw = (uint32_t)s_gimbal_yaw->state.raw_pos;
+    if (yaw_raw >= 8192U)
+    {
+        LOG_W("gzero: bad yaw raw %lu", (unsigned long)yaw_raw);
+        return;
+    }
+
+    /* 写 Flash 会阻塞主循环约 0.5~1 s，必须先停两轴，且 shoot 不能 ARMED */
+    (void)gimbal_stop_all("gzero");
 
     s_s2_pitch.zero_rad = s_gimbal_pitch->state.pos_rad;
     s_s2_pitch.zero_valid = true;
@@ -749,6 +961,14 @@ static void cmd_gzero(void)
     s_world_zero_valid = true;
     LOG_I("gzero: yaw0=%ld pitch0=%ld mrad (world zero)",
           to_milli(s_s2_yaw.zero_rad), to_milli(s_s2_pitch.zero_rad));
+    if (s2_cal_save(s_s2_pitch.zero_rad, yaw_raw))
+    {
+        LOG_I("gzero: saved to flash (raw=%lu)", (unsigned long)yaw_raw);
+    }
+    else
+    {
+        LOG_W("gzero: flash save FAILED (RAM zero valid only)");
+    }
 }
 
 /**
@@ -1628,6 +1848,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
         LOG_I("gim: p/y <deg> joint | aim <yaw> <pitch> world | gzero | gstat | gstop");
         LOG_I("gim: yaw limit +-3600, pitch limit +-90, ramp 8deg/s, base tilt 12deg");
+        LOG_I("gim: gzero saves zero to flash; boot restores (aim 0 0 -> saved pose)");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -1812,6 +2033,21 @@ void app_init(void)
     s_gimbal_last_ms   = 0U;
     s_gimbal_have_last = false;
     s_world_zero_valid = false;
+    s_restore_pending = false;
+    s_saved_pitch_zero_rad = 0.0f;
+    s_saved_yaw_zero_raw = 0U;
+    {
+        float    saved_pitch_zero = 0.0f;
+        uint16_t saved_yaw_raw = 0U;
+
+        if (s2_cal_load(&saved_pitch_zero, &saved_yaw_raw))
+        {
+            s_saved_pitch_zero_rad = saved_pitch_zero;
+            s_saved_yaw_zero_raw = (uint32_t)saved_yaw_raw;
+            s_restore_pending = true;
+            LOG_I("gzero: flash zero found, waiting feedback");
+        }
+    }
     {
         pid_cfg_t yaw_cfg;
 
@@ -1838,7 +2074,7 @@ void app_init(void)
     s_tlm_last_ms = 0U;
     s_tlm_started = false;
     LOG_I("safety: S3 DISARMED (zero output); type help on UART");
-    LOG_I("gimbal: S2 single-axis test ready (p/y <deg>, gstat, gstop)");
+    LOG_I("gimbal: S2 ready (p/y, aim, gzero, gstat, gstop)");
 
 #if (APP_CAN_DEBUG == 1)
     app_can_dbg_init();
@@ -1863,6 +2099,9 @@ void app_run(void)
     }
 
     motor_mgr_tick(now_ms);
+
+    /* 若 Flash 有保存的世界零位：首帧反馈到后即在串口命令前恢复 */
+    s2_restore_zero_task();
 
     app_cmd_poll(now_ms);
 

@@ -433,8 +433,8 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
-#define S2_PITCH_RAMP_DEG_S         50.0f    /* 支撑固定后提速：20deg/s 实测 perr<0.64deg */
-#define S2_YAW_RAMP_DEG_S           45.0f    /* 支撑固定后的小yaw负载大减：12deg/s 实测稳，本轮直接45deg/s */
+#define S2_PITCH_RAMP_DEG_S         20.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
+#define S2_YAW_RAMP_DEG_S           12.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          90.0f
@@ -443,22 +443,22 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_FOLLOW_ERR_DEG           6.0f
 #define S2_FOLLOW_ERR_MS            500U
 #define S2_YAW_RAMP_ERR_DEG         12.0f
-#define S2_YAW_RAMP_ERR_MS          1000U  /* 提速后起步瞬时滞后允许 <1s；连续超过12°达1s才停 */
+#define S2_YAW_RAMP_ERR_MS          1000U  /* 12°/s 提速后起步瞬时滞后会 >12° 约0.5s 后开始回落；500ms 会误停，改1s */
 
 /* VOFA 录波结论：
- * - 之前的 46Hz 极限环/失稳与“撑起结构没支起来、小 yaw 硬顶整个上部机构”有关。
- *   22:12:55 录波（808e65c，支撑已固定）12deg/s 全程稳定：yerr<5.7deg、yint<=183mA、
- *   ycmd 最大530mA（满量程3A的18%）。既然负载前提已变，本轮放开到 6.0/1.2/Ki0.5，
- *   vmax0.9rad/s、限流2.5A、积分限幅0.8A，斜坡YAW45deg/s、PITCH50deg/s。
- * - 重力前馈 -0.20*sin(yaw) 与斜坡FF0.05A 保留（支撑固定后仍能稳定跟踪）；速度环无 LPF。 */
-#define S2_YAW_POS_KP               6.0f
-#define S2_YAW_VEL_MAX_RAD_S        0.9f     /* 约52deg/s，斜坡45deg/s用不到满 */
-#define S2_YAW_VEL_KP               1.2f
-#define S2_YAW_VEL_KI               0.5f
-#define S2_YAW_CUR_MAX_A            2.5f     /* GM6020满量程±3A；由1.0A放到2.5A（83%） */
-#define S2_YAW_INTEGRAL_MAX_A       0.8f
+ * - 比例增益高（012e38a、505c8c3）-> 46Hz 极限环；低增益（bbf50b9）-> 推不动。
+ * - 用户澄清 0A 后的 ypos 突变是手拨，不能当重力证据；但 -8°过冲 / +70°、-102°不够
+ *   说明角度相关负载仍存在，重力前馈 -0.20*sin(yaw) 保留。
+ * - 低 Kp（1.5/0.3）防止振荡；本轮提高积分 Ki 0.05->0.8（限幅0.4A）让积分补足未知负载，
+ *   在到位前不因 FF/重力误差而 follow err；斜坡摩擦 FF0.05A。 */
+#define S2_YAW_POS_KP               1.5f
+#define S2_YAW_VEL_MAX_RAD_S        0.35f
+#define S2_YAW_VEL_KP               0.3f
+#define S2_YAW_VEL_KI               0.8f
+#define S2_YAW_CUR_MAX_A            1.0f
+#define S2_YAW_INTEGRAL_MAX_A       0.4f
 #define S2_YAW_GRAV_A               0.20f   /* 重力前馈：I = -GRAV_A*sin(yaw_rel)；后倾12°带来的随角度变化的重力力矩 */
-#define S2_YAW_FF_A                 0.05f   /* 斜坡摩擦前馈（在重力前馈之上的小量） */
+#define S2_YAW_FF_A                 0.05f   /* 8deg/s 斜坡摩擦前馈（在重力前馈之上的小量） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 

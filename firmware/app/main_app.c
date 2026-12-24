@@ -442,7 +442,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_FOLLOW_ERR_DEG           6.0f
 #define S2_FOLLOW_ERR_MS            500U
 #define S2_YAW_RAMP_ERR_DEG         12.0f
-#define S2_YAW_RAMP_ERR_MS          500U
+#define S2_YAW_RAMP_ERR_MS          1000U  /* 12°/s 提速后起步瞬时滞后会 >12° 约0.5s 后开始回落；500ms 会误停，改1s */
 
 /* VOFA 录波结论：
  * - 比例增益高（012e38a、505c8c3）-> 46Hz 极限环；低增益（bbf50b9）-> 推不动。

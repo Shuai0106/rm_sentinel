@@ -22,6 +22,7 @@
 #include "motor_drrobot.h"
 #include "motor_mgr.h"
 #include "motor_config.h"
+#include "lpf.h"
 #include "pid.h"
 #include "ramp.h"
 #include "shoot.h"
@@ -433,12 +434,15 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_PITCH_RECOVER_MS         250U
 #define S2_FOLLOW_ERR_DEG           6.0f
 #define S2_FOLLOW_ERR_MS            500U
+#define S2_YAW_RAMP_ERR_DEG         12.0f
+#define S2_YAW_RAMP_ERR_MS          500U
 
-#define S2_YAW_POS_KP               3.0f
-#define S2_YAW_VEL_MAX_RAD_S        0.35f
-#define S2_YAW_VEL_KP               0.6f
-#define S2_YAW_VEL_KI               0.25f
-#define S2_YAW_CUR_MAX_A            0.6f
+#define S2_YAW_POS_KP               6.0f
+#define S2_YAW_VEL_MAX_RAD_S        0.8f
+#define S2_YAW_VEL_KP               1.2f
+#define S2_YAW_VEL_KI               0.5f
+#define S2_YAW_CUR_MAX_A            1.5f
+#define S2_YAW_VEL_LPF_HZ           30.0f
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 
@@ -471,6 +475,7 @@ typedef struct
     float    ramp_deg;
     uint32_t follow_err_ms;
     pid_t    vel_pid;
+    lpf_t    vel_lpf;
 } s2_yaw_ctrl_t;
 
 static motor_t         *s_gimbal_pitch = NULL;
@@ -570,6 +575,7 @@ static bool s2_yaw_stop(const char *why)
         s_gimbal_yaw->cmd = 0.0f;   /* 即使 motor_set 失败也要确保下一帧是 0A */
     }
     pid_reset(&s_s2_yaw.vel_pid);
+    lpf_reset(&s_s2_yaw.vel_lpf);
     LOG_W("yaw: stop (%s) -> 0A", why);
     return true;
 }
@@ -657,6 +663,7 @@ static bool s2_yaw_set_target(float deg)
         s_s2_yaw.ramp_deg = actual_deg;
         s_s2_yaw.follow_err_ms = 0U;
         pid_reset(&s_s2_yaw.vel_pid);
+    lpf_reset(&s_s2_yaw.vel_lpf);
         s_s2_yaw.active = true;
         s_s2_yaw.live = true;
         LOG_I("y: tgt=%ldmdeg from=%ldmdeg",
@@ -900,6 +907,7 @@ static void s2_restore_zero_task(void)
     s_s2_yaw.ramp_deg = 0.0f;
     s_s2_yaw.follow_err_ms = 0U;
     pid_reset(&s_s2_yaw.vel_pid);
+    lpf_reset(&s_s2_yaw.vel_lpf);
 
     s_world_zero_valid = true;
     s_restore_pending = false;
@@ -957,6 +965,7 @@ static void cmd_gzero(void)
     s_s2_yaw.ramp_deg = 0.0f;
     s_s2_yaw.follow_err_ms = 0U;
     pid_reset(&s_s2_yaw.vel_pid);
+    lpf_reset(&s_s2_yaw.vel_lpf);
 
     s_world_zero_valid = true;
     LOG_I("gzero: yaw0=%ld pitch0=%ld mrad (world zero)",
@@ -1196,12 +1205,15 @@ static void gimbal_tick(uint32_t now_ms)
                 float vset;
                 float cur;
                 float err_deg;
+                float vel_meas;
                 bool  pid_bad;
+                bool  ramping;
 
                 s_s2_yaw.ramp_deg = ramp_limit(s_s2_yaw.ramp_deg,
                                                s_s2_yaw.target_deg,
                                                S2_RAMP_DEG_PER_TICK,
                                                S2_RAMP_DEG_PER_TICK);
+                ramping = (fabsf(s_s2_yaw.ramp_deg - s_s2_yaw.target_deg) > 0.01f);
                 perr_rad = (s_s2_yaw.zero_rad +
                             s_s2_yaw.ramp_deg * S2_DEG_TO_RAD) -
                            s_gimbal_yaw->state.pos_rad;
@@ -1211,7 +1223,8 @@ static void gimbal_tick(uint32_t now_ms)
                 }
                 vset = s2_clamp(S2_YAW_POS_KP * perr_rad,
                                 -S2_YAW_VEL_MAX_RAD_S, S2_YAW_VEL_MAX_RAD_S);
-                cur = pid_update(&s_s2_yaw.vel_pid, vset, s_gimbal_yaw->state.vel_rad_s);
+                vel_meas = lpf_update(&s_s2_yaw.vel_lpf, s_gimbal_yaw->state.vel_rad_s);
+                cur = pid_update(&s_s2_yaw.vel_pid, vset, vel_meas);
                 err_deg = fabsf(s_s2_yaw.ramp_deg - actual_deg);
                 pid_bad = pid_fault(&s_s2_yaw.vel_pid);
 
@@ -1219,10 +1232,10 @@ static void gimbal_tick(uint32_t now_ms)
                 {
                     (void)s2_yaw_stop(pid_bad ? "pid fault" : "apply");
                 }
-                else if (err_deg > S2_FOLLOW_ERR_DEG)
+                else if (ramping && (err_deg > S2_YAW_RAMP_ERR_DEG))
                 {
                     s_s2_yaw.follow_err_ms += S2_TICK_MS;
-                    if (s_s2_yaw.follow_err_ms >= S2_FOLLOW_ERR_MS)
+                    if (s_s2_yaw.follow_err_ms >= S2_YAW_RAMP_ERR_MS)
                     {
                         (void)s2_yaw_stop("follow err");
                     }
@@ -2062,6 +2075,11 @@ void app_init(void)
         if (!pid_init(&s_s2_yaw.vel_pid, &yaw_cfg))
         {
             LOG_E("gimbal: yaw velocity PID init failed");
+        }
+        if (!lpf_init(&s_s2_yaw.vel_lpf, S2_YAW_VEL_LPF_HZ,
+                      1000.0f / (float)S2_TICK_MS))
+        {
+            LOG_E("gimbal: yaw velocity LPF init failed");
         }
     }
     g_ctrl_ticks   = 0U;

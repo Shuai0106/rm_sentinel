@@ -113,13 +113,13 @@ static void test_units_and_limits(void)
     CHECK(c->dir == 1.0f);            /* S1 实测：正 → 左前方 */
 
     c = motor_config_get(MOTOR_CFG_FRIC_L);
-    CHECK(fabsf(c->gear_ratio - (3591.0f / 187.0f)) < 1e-3f);
+    CHECK(fabsf(c->gear_ratio - 1.0f) < 1e-6f);
     CHECK(fabsf(c->limit_max - 20.0f) < 1e-6f);
     CHECK(fabsf(c->limit_min + 20.0f) < 1e-6f);
     CHECK(c->dir == 1.0f);            /* S1 实测：正 → 弹丸向外 */
 
     c = motor_config_get(MOTOR_CFG_FRIC_R);
-    CHECK(fabsf(c->gear_ratio - (3591.0f / 187.0f)) < 1e-3f);
+    CHECK(fabsf(c->gear_ratio - 1.0f) < 1e-6f);
     CHECK(c->dir == -1.0f);           /* S1 实测：原来 +1 往内带，取反后正 → 向外 */
 
     c = motor_config_get(MOTOR_CFG_FEED);

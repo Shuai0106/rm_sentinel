@@ -17,8 +17,8 @@
 /** 反馈超时：三种电机的反馈都远快于此（DM 500 Hz 以上、DJI 1 kHz、大然参数轮询 ≥100 Hz） */
 #define MOTOR_CFG_TIMEOUT_MS   50U
 
-/** M3508 P36 行星减速比 3591/187；与 motor_dji.c 的 DJI_M3508_GEAR 同值 */
-#define MOTOR_CFG_M3508_GEAR   19.2032085561f
+/** 左右摩擦轮：M3508 无减速箱，摩擦轮直接装在转子上（1:1，D≈60mm） */
+#define MOTOR_CFG_FRIC_GEAR    1.0f
 /** M2006 P36 减速比；与 motor_dji.c 的 DJI_M2006_GEAR 同值 */
 #define MOTOR_CFG_M2006_GEAR   36.0f
 /** 大然 PITCH 的软件位置钳位：S1 用保守的 ±π rad，机械软限位在 S2 标定 */
@@ -101,7 +101,7 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .ctrl_id     = CANID_DJI_CURRENT_1_4,
         .fb_id       = CANID_M3508_FRIC_L_FB,
         .mode        = MOTOR_MODE_CURRENT,
-        .gear_ratio  = MOTOR_CFG_M3508_GEAR,
+        .gear_ratio  = MOTOR_CFG_FRIC_GEAR,
         .dir         = 1.0f,   /* S1：正电流 → 弹丸向外的方向 */
         .limit_min   = -20.0f,
         .limit_max   =  20.0f,
@@ -115,7 +115,7 @@ static const motor_cfg_t k_motor_cfg[MOTOR_CFG_COUNT] =
         .ctrl_id     = CANID_DJI_CURRENT_1_4,
         .fb_id       = CANID_M3508_FRIC_R_FB,
         .mode        = MOTOR_MODE_CURRENT,
-        .gear_ratio  = MOTOR_CFG_M3508_GEAR,
+        .gear_ratio  = MOTOR_CFG_FRIC_GEAR,
         .dir         = -1.0f,  /* S1：原来 +1 会把弹丸往内带；取反后正目标向外 */
         .limit_min   = -20.0f,
         .limit_max   =  20.0f,

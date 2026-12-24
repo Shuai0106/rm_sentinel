@@ -52,14 +52,14 @@ extern "C" {
 /** 控制周期：1 kHz */
 #define SHOOT_DT_S                      0.001f
 
-/** 摩擦轮（输出轴转速） */
-#define SHOOT_FRIC_VEL_MAX_RAD_S        30.0f   /**< 目标上限（约 5500 转子 rpm） */
+/** 摩擦轮（真实轮子角速度 rad/s：M3508 无减速箱，轮子=转子 1:1；D≈60mm） */
+#define SHOOT_FRIC_VEL_MAX_RAD_S        950.0f  /**< 目标上限（约 9070 rpm；24m/s 理论需 ~890 rad/s） */
 #define SHOOT_FRIC_CURRENT_MAX_A        4.0f    /**< 每路电流限幅（初始保守值） */
-#define SHOOT_FRIC_ACCEL_RAD_S2         10.0f   /**< 目标斜坡：0→30 约 3 s */
-#define SHOOT_FRIC_KP                   0.20f   /**< A / (rad/s) */
-#define SHOOT_FRIC_KI                   1.5f    /**< A / (rad/s·s) */
-#define SHOOT_FRIC_DEADBAND_RAD_S       0.05f
-#define SHOOT_FRIC_READY_MIN_RAD_S      5.0f    /**< 低于此速度永不判就绪 */
+#define SHOOT_FRIC_ACCEL_RAD_S2         192.0f  /**< 目标斜坡：折算后的物理值（原 10×19.203） */
+#define SHOOT_FRIC_KP                   0.0104f /**< A / (rad/s)：原 0.20÷19.203 */
+#define SHOOT_FRIC_KI                   0.078f  /**< A / (rad/s·s)：原 1.5÷19.203 */
+#define SHOOT_FRIC_DEADBAND_RAD_S       0.96f
+#define SHOOT_FRIC_READY_MIN_RAD_S      96.0f   /**< 低于此速度永不判就绪（原 5×19.203） */
 #define SHOOT_FRIC_READY_ENGAGE_RATIO   0.80f   /**< 未拨弹→允许拨弹的门槛 */
 #define SHOOT_FRIC_READY_HOLD_RATIO     0.70f   /**< 拨弹中→继续保持的门槛 */
 

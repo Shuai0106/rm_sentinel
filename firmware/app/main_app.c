@@ -225,6 +225,10 @@ static char     s_tlm_buf[192];
 static uint32_t s_tlm_last_ms = 0U;
 static bool     s_tlm_started = false;
 
+static char     s_gim_tlm_buf[192];
+static uint32_t s_gim_tlm_last_ms = 0U;
+static bool     s_gim_tlm_started = false;
+
 static const char *safety_state_str(uint32_t state)
 {
     switch (state)
@@ -426,6 +430,7 @@ static bool ctrl_recent(uint32_t now_ms)
  *  大然自身反馈，gzero 之后以水平姿态为零。
  * ========================================================================== */
 #define S2_TICK_MS                  2U
+#define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_RAMP_DEG_S               8.0f
 #define S2_RAMP_DEG_PER_TICK        (S2_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
@@ -1262,6 +1267,78 @@ static void gimbal_tick(uint32_t now_ms)
     }
 }
 
+/**
+ * @brief 云台 100 Hz VOFA FireWater CSV（shoot 非 ARMED 且云台 active 时自动发）
+ * @note  列：ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,
+ *             yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr
+ *        p/y 角度 mdeg、速度 mdeg/s、力矩 mNm、电流 mA、温度 ℃。
+ *        pst: 0=IDLE,1=RECOVER,2=RUN；yst: 0=IDLE,2=RUN。
+ *        与 S3 的 21 列 ARMED 遥测互斥，避免两种列数混在 VOFA 里。
+ */
+static void app_gimbal_telemetry_tick(uint32_t now_ms)
+{
+    float p_rel_deg;
+    float p_err_deg;
+    float y_rel_deg;
+    float y_err_deg;
+    int   p_state;
+    int   y_state;
+    int   n;
+
+    if (g_safety_state == SAFETY_ARMED)
+    {
+        s_gim_tlm_started = false;
+        return;
+    }
+    if ((s_gimbal_pitch == NULL) || (s_gimbal_yaw == NULL) ||
+        ((!s_s2_pitch.active) && (!s_s2_yaw.active)))
+    {
+        s_gim_tlm_started = false;
+        return;
+    }
+    if (s_gim_tlm_started &&
+        ((uint32_t)(now_ms - s_gim_tlm_last_ms) < S2_TLM_PERIOD_MS))
+    {
+        return;
+    }
+    s_gim_tlm_started = true;
+    s_gim_tlm_last_ms = now_ms;
+
+    p_state = s_s2_pitch.active ? (s_s2_pitch.recovering ? 1 : 2) : 0;
+    y_state = s_s2_yaw.active ? 2 : 0;
+    p_rel_deg = s_s2_pitch.zero_valid
+              ? ((s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG)
+              : 0.0f;
+    p_err_deg = s_s2_pitch.ramp_deg - p_rel_deg;
+    y_rel_deg = s_s2_yaw.zero_valid
+              ? ((s_gimbal_yaw->state.pos_rad - s_s2_yaw.zero_rad) * S2_RAD_TO_DEG)
+              : 0.0f;
+    y_err_deg = s_s2_yaw.ramp_deg - y_rel_deg;
+
+    n = snprintf(s_gim_tlm_buf, sizeof(s_gim_tlm_buf),
+                 "%lu,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                 (unsigned long)now_ms, p_state,
+                 to_milli(s_s2_pitch.target_deg),
+                 to_milli(s_s2_pitch.ramp_deg),
+                 to_milli(p_rel_deg),
+                 to_milli(s_gimbal_pitch->state.vel_rad_s * S2_RAD_TO_DEG),
+                 to_milli(s_gimbal_pitch->state.torque_nm),
+                 (long)(s_gimbal_pitch->state.temp_c + 0.5f),
+                 to_milli(p_err_deg),
+                 y_state,
+                 to_milli(s_s2_yaw.target_deg),
+                 to_milli(s_s2_yaw.ramp_deg),
+                 to_milli(y_rel_deg),
+                 to_milli(s_gimbal_yaw->state.vel_rad_s * S2_RAD_TO_DEG),
+                 to_milli(s_gimbal_yaw->state.current_a),
+                 (long)(s_gimbal_yaw->state.temp_c + 0.5f),
+                 to_milli(y_err_deg));
+    if (n > 0)
+    {
+        (void)uart_debug_write((const uint8_t *)s_gim_tlm_buf, (uint16_t)n, 0U);
+    }
+}
+
 /* ------------------------------ 串口命令处理 ------------------------------ */
 
 static void cmd_arm(uint32_t now_ms)
@@ -1862,6 +1939,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("gim: p/y <deg> joint | aim <yaw> <pitch> world | gzero | gstat | gstop");
         LOG_I("gim: yaw limit +-3600, pitch limit +-90, ramp 8deg/s, base tilt 12deg");
         LOG_I("gim: gzero saves zero to flash; boot restores (aim 0 0 -> saved pose)");
+        LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -2091,6 +2169,8 @@ void app_init(void)
     s_cmd_overflow = false;
     s_tlm_last_ms = 0U;
     s_tlm_started = false;
+    s_gim_tlm_last_ms = 0U;
+    s_gim_tlm_started = false;
     LOG_I("safety: S3 DISARMED (zero output); type help on UART");
     LOG_I("gimbal: S2 ready (p/y, aim, gzero, gstat, gstop)");
 
@@ -2156,6 +2236,7 @@ void app_run(void)
     gimbal_tick(now_ms);
 
     app_telemetry_tick(now_ms);
+    app_gimbal_telemetry_tick(now_ms);
 
     uart_debug_poll();
 }

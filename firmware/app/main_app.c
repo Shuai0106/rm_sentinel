@@ -447,8 +447,9 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_POS_KP               3.0f
 #define S2_YAW_VEL_MAX_RAD_S        0.35f
 #define S2_YAW_VEL_KP               0.6f
-#define S2_YAW_VEL_KI               0.25f
+#define S2_YAW_VEL_KI               0.05f
 #define S2_YAW_CUR_MAX_A            1.0f
+#define S2_YAW_FF_A                 0.18f   /* 8deg/s 斜坡时克服摩擦的前馈电流（由 21:32 录波稳定段 ycur≈0.16~0.19A 估计） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 
@@ -1232,6 +1233,13 @@ static void gimbal_tick(uint32_t now_ms)
                 vset = s2_clamp(S2_YAW_POS_KP * perr_rad,
                                 -S2_YAW_VEL_MAX_RAD_S, S2_YAW_VEL_MAX_RAD_S);
                 cur = pid_update(&s_s2_yaw.vel_pid, vset, s_gimbal_yaw->state.vel_rad_s);
+                if (ramping)
+                {
+                    /* 用固定前馈承担 8deg/s 斜坡的摩擦，降低积分累积/低速速度量化噪声引起的极限环 */
+                    cur += (s_s2_yaw.target_deg > s_s2_yaw.ramp_deg)
+                         ? S2_YAW_FF_A : -S2_YAW_FF_A;
+                    cur = s2_clamp(cur, -S2_YAW_CUR_MAX_A, S2_YAW_CUR_MAX_A);
+                }
                 err_deg = fabsf(s_s2_yaw.ramp_deg - actual_deg);
                 pid_bad = pid_fault(&s_s2_yaw.vel_pid);
 
@@ -1272,7 +1280,7 @@ static void gimbal_tick(uint32_t now_ms)
 /**
  * @brief 云台 100 Hz VOFA FireWater CSV（shoot 非 ARMED 且云台 active 时自动发）
  * @note  列：ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,
- *             yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr
+ *             yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint
  *        p/y 角度 mdeg、速度 mdeg/s、力矩 mNm、电流 mA、温度 ℃。
  *        pst: 0=IDLE,1=RECOVER,2=RUN；yst: 0=IDLE,2=RUN。
  *        与 S3 的 21 列 ARMED 遥测互斥，避免两种列数混在 VOFA 里。
@@ -1318,7 +1326,7 @@ static void app_gimbal_telemetry_tick(uint32_t now_ms)
     y_err_deg = s_s2_yaw.ramp_deg - y_rel_deg;
 
     n = snprintf(s_gim_tlm_buf, sizeof(s_gim_tlm_buf),
-                 "%lu,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                 "%lu,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
                  (unsigned long)now_ms, p_state,
                  to_milli(s_s2_pitch.target_deg),
                  to_milli(s_s2_pitch.ramp_deg),
@@ -1334,7 +1342,9 @@ static void app_gimbal_telemetry_tick(uint32_t now_ms)
                  to_milli(s_gimbal_yaw->state.vel_rad_s * S2_RAD_TO_DEG),
                  to_milli(s_gimbal_yaw->state.current_a),
                  (long)(s_gimbal_yaw->state.temp_c + 0.5f),
-                 to_milli(y_err_deg));
+                 to_milli(y_err_deg),
+                 to_milli(s_gimbal_yaw->cmd),
+                 to_milli(s_s2_yaw.vel_pid.integral));
     if (n > 0)
     {
         (void)uart_debug_write((const uint8_t *)s_gim_tlm_buf, (uint16_t)n, 0U);
@@ -1941,7 +1951,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("gim: p/y <deg> joint | aim <yaw> <pitch> world | gzero | gstat | gstop");
         LOG_I("gim: yaw limit +-3600, pitch limit +-90, ramp 8deg/s, base tilt 12deg");
         LOG_I("gim: gzero saves zero to flash; boot restores (aim 0 0 -> saved pose)");
-        LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr");
+        LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {

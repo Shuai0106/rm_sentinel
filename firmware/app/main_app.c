@@ -443,17 +443,16 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_ERR_MS          500U
 
 /* VOFA 录波结论：012e38a 增益翻倍+低通时 YAW 0.65s 失稳；505c8c3 增益回退仍 4.2s 失稳；
- * 56cabce 降积分后仍失稳 -> 比例增益过大；bbf50b9 增益减半+FF0.10 后 YAW 被重力/摩擦卡住不动
- * （0A 时自由下滑、ypos 从 -67° 掉到 -84°/s；225mA 仍撑不住）。
- * 由 56cabce 稳定段 ycmd≈0.09A 和角度关系拟合出重力项约 -0.20*sin(yaw) A；
- * 现在加常驻重力前馈（不是只在斜坡），斜坡摩擦前馈改小到 0.05A，比例增益保持 bbf50b9。 */
+ * 56cabce 降积分后仍失稳 -> 比例增益过大；bbf50b9 增益减半+FF0.10 后 YAW 跟不上 8°/s 斜坡
+ * （2s 只挪 0.7°、yerr 15.8° 后 follow err 停 0A）。用户澄清停 0A 后的 ypos 突变是手拨的，
+ * 不能当作重力证据（0dc3756 的角度重力前馈理由不足，已撤回）。现保持低增益 bbf50b9，
+ * 只把斜坡摩擦前馈回到 56cabce 能推动的 0.18A，先验证低增益+足够前馈能否稳定。 */
 #define S2_YAW_POS_KP               1.5f
 #define S2_YAW_VEL_MAX_RAD_S        0.35f
 #define S2_YAW_VEL_KP               0.3f
 #define S2_YAW_VEL_KI               0.05f
 #define S2_YAW_CUR_MAX_A            1.0f
-#define S2_YAW_GRAV_A               0.20f   /* 重力前馈：I = -GRAV_A*sin(yaw_rel)；后倾12°带来的随角度变化的重力力矩 */
-#define S2_YAW_FF_A                 0.05f   /* 8deg/s 斜坡摩擦前馈（在重力前馈之上的小量） */
+#define S2_YAW_FF_A                 0.18f   /* 8deg/s 斜坡摩擦前馈（低增益下须足够推动；FF0.10 推不动） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 
@@ -1220,7 +1219,6 @@ static void gimbal_tick(uint32_t now_ms)
                 float vset;
                 float cur;
                 float err_deg;
-                float yaw_rel_rad;
                 bool  pid_bad;
                 bool  ramping;
 
@@ -1239,9 +1237,6 @@ static void gimbal_tick(uint32_t now_ms)
                 vset = s2_clamp(S2_YAW_POS_KP * perr_rad,
                                 -S2_YAW_VEL_MAX_RAD_S, S2_YAW_VEL_MAX_RAD_S);
                 cur = pid_update(&s_s2_yaw.vel_pid, vset, s_gimbal_yaw->state.vel_rad_s);
-                yaw_rel_rad = actual_deg * S2_DEG_TO_RAD;
-                /* 倾斜 yaw 轴带来的重力力矩前馈：负角度时重力往负方向拉，需正电流顶住 */
-                cur += -S2_YAW_GRAV_A * sinf(yaw_rel_rad);
                 if (ramping)
                 {
                     /* 用固定前馈承担 8deg/s 斜坡的摩擦，降低积分累积/低速速度量化噪声引起的极限环 */

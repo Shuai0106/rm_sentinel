@@ -82,7 +82,8 @@ extern "C" {
 #define SHOOT_FEED_UNJAM_A              3.0f    /**< unjam 反转退弹电流（A，负向） */
 #define SHOOT_FEED_UNJAM_MS             300U    /**< unjam 反转持续时间（ms），到点自动停 */
 #define SHOOT_FEED_JAM_BACK_RAD         SHOOT_FEED_STEP_RAD /**< 卡弹自动反转整槽=45°（半槽 22.5° 不够） */
-#define SHOOT_FEED_JAM_RETRIES          2U      /**< 每颗最多自动反转重试次数，之后 TRIP_STALL */
+#define SHOOT_FEED_JAM_RETRIES          2U      /**< 单发每颗 / 连续模式连续卡顿最多自动反转 2 次 */
+#define SHOOT_FEED_JAM_RESET_MS         1000U   /**< 连续模式恢复后正常运行 1s，重试预算清零 */
 #define SHOOT_BURST_DEFAULT_INTERVAL_MS 500U    /**< burst 不给间隔时用 */
 #define SHOOT_BURST_MAX                 100U    /**< 一次最多 N 发 */
 #define SHOOT_BURST_MAX_INTERVAL_MS     60000U
@@ -124,6 +125,7 @@ typedef struct
     bool     cont_recover_active;     /**< 连续拨弹卡住后正在反转半/整槽 */
     float    cont_recover_target_rad; /**< 连续拨弹反转的目标位置 */
     uint8_t  cont_jam_retries_left;   /**< 本次连续发射剩余自动重试次数 */
+    uint32_t cont_recovered_at_ms;    /**< 最近一次连续恢复完成时刻，用于重置重试预算 */
     /* 拨弹开环电流调试（feedc，仅 ARMED 时） */
     bool     manual_current_active;
     float    manual_current_a;

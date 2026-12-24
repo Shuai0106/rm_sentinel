@@ -147,6 +147,7 @@ void shoot_set_fire(shoot_t *s, bool on)
     s->cont_recover_active = false;
     s->cont_recover_target_rad = 0.0f;
     s->cont_jam_retries_left = on ? (uint8_t)SHOOT_FEED_JAM_RETRIES : 0U;
+    s->cont_recovered_at_ms = 0U;
     s->feed_ramp_rad_s = 0.0f;
     pid_reset(&s->pid_feed);
     s->manual_current_active = false;
@@ -475,6 +476,7 @@ bool shoot_update(shoot_t *s, uint32_t now_ms)
                     (fabsf(vf) < SHOOT_FEED_STEP_DONE_VEL_RAD_S))
                 {
                     s->cont_recover_active = false;
+                    s->cont_recovered_at_ms = now_ms;
                     s->feed_ramp_rad_s = 0.0f;
                     pid_reset(&s->pid_feed);
                     out_f = 0.0f;
@@ -488,6 +490,14 @@ bool shoot_update(shoot_t *s, uint32_t now_ms)
             }
             else
             {
+                /* 连续模式：成功恢复并稳定运行 1 s 后，重试预算恢复。
+                 * 这样一场比赛里不会因为累计 2 次卡顿就用完；连续卡顿仍会在 2 次后 TRIP。 */
+                if ((s->cont_jam_retries_left < (uint8_t)SHOOT_FEED_JAM_RETRIES) &&
+                    ((uint32_t)(now_ms - s->cont_recovered_at_ms) >= SHOOT_FEED_JAM_RESET_MS))
+                {
+                    s->cont_jam_retries_left = (uint8_t)SHOOT_FEED_JAM_RETRIES;
+                }
+
                 /* 连续拨弹：速度斜坡 + 速度 PI（go / fire on；与单发步进分开） */
                 const float step = SHOOT_FEED_ACCEL_RAD_S2 * SHOOT_DT_S;
                 s->feed_ramp_rad_s = ramp_limit(s->feed_ramp_rad_s, s->feed_target_rad_s,

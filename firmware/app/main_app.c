@@ -410,20 +410,25 @@ static bool ctrl_recent(uint32_t now_ms)
 /* ==========================================================================
  *  S2 单轴云台测试（PITCH / 小 YAW，最小实现）
  *
- *  与 S3 发射链的安全状态机独立：云台只在收到 p / y 命令后才动作。
- *  共同：目标相对“首次命令时的位置”为零位；初始测试包络 ±20°（不是机械极限）、
- *        8°/s 斜坡、过温/掉线/跟随误差自动停、gstop 立即停。
+ *  与 S3 发射链的安全状态机独立：云台只在收到 p / y / aim 命令后才动作。
+ *  共同：目标相对零位（首次 p/y 或 gzero 标定）；PITCH 初始包络 ±20°、
+ *        YAW 软件上限 ±3600°（滑环无限位，仅防失控）、8°/s 斜坡、
+ *        过温/掉线/跟随误差自动停、gstop 立即停。
  *  PITCH：大然位置模式 set_angle（0x19），2 ms 一帧；停 = estop，
  *         再次 p 时先 recover，等 250 ms 再开始发 set_angle。
  *  小 YAW：GM6020 0x1FE 电流模式，外部 位置P -> 速度PI -> 电流（初始 ±0.6A），
  *         2 ms 一帧；停 = 0A（只要发过 0x1FE，就持续发 0A 帧，避免残留指令）。
+ *  倾角补偿（2026-12-24 确认）：小 YAW 轴在前后平面内向后倾 β=12°，
+ *  gzero 把当前（前向+水平）姿态记为世界零位；aim <yaw> <pitch> 按
+ *  v'=R_y(β)v 反算 yaw 关节角 / PITCH 关节角。PITCH=0 的机械零位按
+ *  大然自身反馈，gzero 之后以水平姿态为零。
  * ========================================================================== */
 #define S2_TICK_MS                  2U
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_RAMP_DEG_S               8.0f
 #define S2_RAMP_DEG_PER_TICK        (S2_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          20.0f
-#define S2_YAW_LIMIT_DEG            20.0f
+#define S2_YAW_LIMIT_DEG            3600.0f   /* 滑环无限制；软件防失控上限 ±10 圈 */
 #define S2_PITCH_RECOVER_MS         250U
 #define S2_FOLLOW_ERR_DEG           6.0f
 #define S2_FOLLOW_ERR_MS            500U
@@ -438,6 +443,10 @@ static bool ctrl_recent(uint32_t now_ms)
 
 #define S2_RAD_TO_DEG               57.2957795131f
 #define S2_DEG_TO_RAD               0.01745329252f
+#define S2_PI                       3.14159265359f
+#define S2_TWO_PI                   6.28318530718f
+#define S2_BASE_TILT_DEG            12.0f
+#define S2_BASE_TILT_RAD            (S2_BASE_TILT_DEG * S2_DEG_TO_RAD)
 
 typedef struct
 {
@@ -469,6 +478,7 @@ static s2_pitch_ctrl_t  s_s2_pitch;
 static s2_yaw_ctrl_t    s_s2_yaw;
 static uint32_t         s_gimbal_last_ms = 0U;
 static bool             s_gimbal_have_last = false;
+static bool             s_world_zero_valid = false;
 
 static bool parse_float_value(const char *s, float *out);
 
@@ -557,24 +567,15 @@ static bool gimbal_stop_all(const char *why)
     return any;
 }
 
-static void cmd_pitch(const char *arg, uint32_t now_ms)
+static bool s2_pitch_set_target(float deg, uint32_t now_ms)
 {
-    float       deg;
     float       actual_deg;
-    const char *problem;
+    const char *problem = s2_axis_problem(s_gimbal_pitch);
 
-    if ((arg == NULL) || (!parse_float_value(arg, &deg)) ||
-        (fabsf(deg) > S2_PITCH_LIMIT_DEG))
-    {
-        LOG_W("p: need -%ld..%ld deg",
-              to_milli(S2_PITCH_LIMIT_DEG), to_milli(S2_PITCH_LIMIT_DEG));
-        return;
-    }
-    problem = s2_axis_problem(s_gimbal_pitch);
     if (problem != NULL)
     {
         LOG_W("p: pitch not ready (%s)", problem);
-        return;
+        return false;
     }
     if (!s_s2_pitch.zero_valid)
     {
@@ -597,7 +598,7 @@ static void cmd_pitch(const char *arg, uint32_t now_ms)
             s_s2_pitch.active = false;
             s_s2_pitch.recovering = false;
             LOG_W("p: recover tx failed");
-            return;
+            return false;
         }
         LOG_I("p: tgt=%ldmdeg from=%ldmdeg recover=%ums",
               to_milli(deg), to_milli(actual_deg), (unsigned)S2_PITCH_RECOVER_MS);
@@ -607,26 +608,18 @@ static void cmd_pitch(const char *arg, uint32_t now_ms)
         LOG_I("p: tgt=%ldmdeg ramp=%ldmdeg",
               to_milli(deg), to_milli(s_s2_pitch.ramp_deg));
     }
+    return true;
 }
 
-static void cmd_yaw(const char *arg)
+static bool s2_yaw_set_target(float deg)
 {
-    float       deg;
     float       actual_deg;
-    const char *problem;
+    const char *problem = s2_axis_problem(s_gimbal_yaw);
 
-    if ((arg == NULL) || (!parse_float_value(arg, &deg)) ||
-        (fabsf(deg) > S2_YAW_LIMIT_DEG))
-    {
-        LOG_W("y: need -%ld..%ld deg",
-              to_milli(S2_YAW_LIMIT_DEG), to_milli(S2_YAW_LIMIT_DEG));
-        return;
-    }
-    problem = s2_axis_problem(s_gimbal_yaw);
     if (problem != NULL)
     {
         LOG_W("y: yaw not ready (%s)", problem);
-        return;
+        return false;
     }
     if (!s_s2_yaw.zero_valid)
     {
@@ -651,6 +644,213 @@ static void cmd_yaw(const char *arg)
     {
         LOG_I("y: tgt=%ldmdeg ramp=%ldmdeg",
               to_milli(deg), to_milli(s_s2_yaw.ramp_deg));
+    }
+    return true;
+}
+
+static void cmd_pitch(const char *arg, uint32_t now_ms)
+{
+    float deg;
+
+    if ((arg == NULL) || (!parse_float_value(arg, &deg)) ||
+        (fabsf(deg) > S2_PITCH_LIMIT_DEG))
+    {
+        LOG_W("p: need -%ld..%ld deg",
+              to_milli(S2_PITCH_LIMIT_DEG), to_milli(S2_PITCH_LIMIT_DEG));
+        return;
+    }
+    (void)s2_pitch_set_target(deg, now_ms);
+}
+
+static void cmd_yaw(const char *arg)
+{
+    float deg;
+
+    if ((arg == NULL) || (!parse_float_value(arg, &deg)) ||
+        (fabsf(deg) > S2_YAW_LIMIT_DEG))
+    {
+        LOG_W("y: need -%ld..%ld deg",
+              to_milli(S2_YAW_LIMIT_DEG), to_milli(S2_YAW_LIMIT_DEG));
+        return;
+    }
+    (void)s2_yaw_set_target(deg);
+}
+
+/** 解析两个以空格分隔的 float；会原地把第一个 token 末尾改成 '\0' */
+static bool parse_two_floats(char *s, float *a, float *b)
+{
+    char *p = s;
+    char *first;
+
+    if ((s == NULL) || (a == NULL) || (b == NULL))
+    {
+        return false;
+    }
+    while ((*p == ' ') || (*p == '\t'))
+    {
+        p++;
+    }
+    first = p;
+    while ((*p != '\0') && (*p != ' ') && (*p != '\t'))
+    {
+        p++;
+    }
+    if (*p != '\0')
+    {
+        *p = '\0';
+        p++;
+    }
+    while ((*p == ' ') || (*p == '\t'))
+    {
+        p++;
+    }
+    if (*p == '\0')
+    {
+        return false;
+    }
+    return parse_float_value(first, a) && parse_float_value(p, b);
+}
+
+/**
+ * @brief 标定“世界零位”：当前小 YAW 指向机器人正前方、PITCH 使枪管/相机水平
+ * @note  当前反馈位置记为两轴零位；若轴正在 RUN，则目标立即设为当前姿态（保持）。
+ *        12° 倾角补偿由 aim 命令在关节角计算里处理。
+ */
+static void cmd_gzero(void)
+{
+    const char *problem;
+
+    problem = s2_axis_problem(s_gimbal_pitch);
+    if (problem != NULL)
+    {
+        LOG_W("gzero: pitch not ready (%s)", problem);
+        return;
+    }
+    problem = s2_axis_problem(s_gimbal_yaw);
+    if (problem != NULL)
+    {
+        LOG_W("gzero: yaw not ready (%s)", problem);
+        return;
+    }
+
+    s_s2_pitch.zero_rad = s_gimbal_pitch->state.pos_rad;
+    s_s2_pitch.zero_valid = true;
+    s_s2_pitch.target_deg = 0.0f;
+    s_s2_pitch.ramp_deg = 0.0f;
+    s_s2_pitch.follow_err_ms = 0U;
+
+    s_s2_yaw.zero_rad = s_gimbal_yaw->state.pos_rad;
+    s_s2_yaw.zero_valid = true;
+    s_s2_yaw.target_deg = 0.0f;
+    s_s2_yaw.ramp_deg = 0.0f;
+    s_s2_yaw.follow_err_ms = 0U;
+    pid_reset(&s_s2_yaw.vel_pid);
+
+    s_world_zero_valid = true;
+    LOG_I("gzero: yaw0=%ld pitch0=%ld mrad (world zero)",
+          to_milli(s_s2_yaw.zero_rad), to_milli(s_s2_pitch.zero_rad));
+}
+
+/**
+ * @brief 世界/机器人坐标目标 -> 关节角（固定基座后倾 12° 补偿）
+ * @param arg "yaw_deg pitch_deg"；yaw 正=左，pitch 正=上（相对 gzero 的水平前向）
+ *
+ * 坐标：x 前, y 左, z 上；v=(cosε cosψ, cosε sinψ, sinε)；v'=R_y(β) v
+ *       yaw 关节 θ=atan2(v'_y, v'_x)；pitch 关节 = asin(v'_z) + β
+ *       （gzero 把水平前向定义为两轴 0；β=12°）
+ * 取离当前 yaw 最近的解，所以跨 ±180° 连续跟踪不会绕远路。
+ */
+static void cmd_aim(char *arg, uint32_t now_ms)
+{
+    float yaw_deg;
+    float pitch_deg;
+    float yr;
+    float pr;
+    float vx;
+    float vy;
+    float vz;
+    float sb;
+    float cb;
+    float vpx;
+    float vpy;
+    float vpz;
+    float delta_rad;
+    float yaw_joint_rad;
+    float yaw_joint_deg;
+    float pitch_joint_deg;
+    float cur_yaw_rad;
+    const char *problem;
+
+    if ((arg == NULL) || (!parse_two_floats(arg, &yaw_deg, &pitch_deg)))
+    {
+        LOG_W("aim: need <yaw_deg> <pitch_deg>");
+        return;
+    }
+    if ((!isfinite(yaw_deg)) || (!isfinite(pitch_deg)) ||
+        (fabsf(pitch_deg) > 89.0f))
+    {
+        LOG_W("aim: pitch must be -89..89 deg");
+        return;
+    }
+    if (!s_world_zero_valid)
+    {
+        LOG_W("aim: send gzero first (forward+level pose)");
+        return;
+    }
+    problem = s2_axis_problem(s_gimbal_pitch);
+    if (problem != NULL)
+    {
+        LOG_W("aim: pitch not ready (%s)", problem);
+        return;
+    }
+    problem = s2_axis_problem(s_gimbal_yaw);
+    if (problem != NULL)
+    {
+        LOG_W("aim: yaw not ready (%s)", problem);
+        return;
+    }
+
+    yr = yaw_deg * S2_DEG_TO_RAD;
+    pr = pitch_deg * S2_DEG_TO_RAD;
+    vx = cosf(pr) * cosf(yr);
+    vy = cosf(pr) * sinf(yr);
+    vz = sinf(pr);
+    sb = sinf(S2_BASE_TILT_RAD);
+    cb = cosf(S2_BASE_TILT_RAD);
+    vpx = cb * vx + sb * vz;
+    vpy = vy;
+    vpz = s2_clamp(-sb * vx + cb * vz, -1.0f, 1.0f);
+
+    delta_rad = asinf(vpz);
+    yaw_joint_rad = atan2f(vpy, vpx);
+    cur_yaw_rad = s_gimbal_yaw->state.pos_rad - s_s2_yaw.zero_rad;
+    while ((yaw_joint_rad - cur_yaw_rad) > S2_PI)
+    {
+        yaw_joint_rad -= S2_TWO_PI;
+    }
+    while ((yaw_joint_rad - cur_yaw_rad) < -S2_PI)
+    {
+        yaw_joint_rad += S2_TWO_PI;
+    }
+
+    yaw_joint_deg = yaw_joint_rad * S2_RAD_TO_DEG;
+    pitch_joint_deg = (delta_rad + S2_BASE_TILT_RAD) * S2_RAD_TO_DEG;
+
+    if ((fabsf(yaw_joint_deg) > S2_YAW_LIMIT_DEG) ||
+        (fabsf(pitch_joint_deg) > S2_PITCH_LIMIT_DEG))
+    {
+        LOG_W("aim: out of joint limits y=%ld p=%ld mdeg",
+              to_milli(yaw_joint_deg), to_milli(pitch_joint_deg));
+        return;
+    }
+
+    LOG_I("aim: w%ld/%ld -> jy=%ld jp=%ld mdeg",
+          to_milli(yaw_deg), to_milli(pitch_deg),
+          to_milli(yaw_joint_deg), to_milli(pitch_joint_deg));
+
+    if (s2_yaw_set_target(yaw_joint_deg))
+    {
+        (void)s2_pitch_set_target(pitch_joint_deg, now_ms);
     }
 }
 
@@ -684,6 +884,8 @@ static void cmd_gstat(void)
               (long)(s_gimbal_yaw->state.temp_c + 0.5f),
               (unsigned)s_gimbal_yaw->state.online);
     }
+    LOG_I("gim zero: %s base_tilt=%ld mdeg",
+          s_world_zero_valid ? "YES" : "NO", to_milli(S2_BASE_TILT_DEG));
 }
 
 /**
@@ -1424,7 +1626,8 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     {
         LOG_I("cmd: go|stop|shot|burst N [ms]|unjam|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
-        LOG_I("gim: p <deg>|y <deg>|gstat|gstop (deg rel zero, limit +-20, ramp 8deg/s)");
+        LOG_I("gim: p/y <deg> joint | aim <yaw> <pitch> world | gzero | gstat | gstop");
+        LOG_I("gim: yaw limit +-3600, pitch limit +-20, ramp 8deg/s, base tilt 12deg");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -1485,6 +1688,14 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     else if ((strcmp(cmd, "y") == 0) || (strcmp(cmd, "yaw") == 0))
     {
         cmd_yaw(arg);
+    }
+    else if (strcmp(cmd, "aim") == 0)
+    {
+        cmd_aim(arg, now_ms);
+    }
+    else if ((strcmp(cmd, "gzero") == 0) || (strcmp(cmd, "gz") == 0))
+    {
+        cmd_gzero();
     }
     else if ((strcmp(cmd, "gstat") == 0) || (strcmp(cmd, "gs") == 0))
     {
@@ -1600,6 +1811,7 @@ void app_init(void)
     (void)memset(&s_s2_yaw, 0, sizeof(s_s2_yaw));
     s_gimbal_last_ms   = 0U;
     s_gimbal_have_last = false;
+    s_world_zero_valid = false;
     {
         pid_cfg_t yaw_cfg;
 

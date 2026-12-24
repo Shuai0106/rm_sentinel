@@ -22,7 +22,6 @@
 #include "motor_drrobot.h"
 #include "motor_mgr.h"
 #include "motor_config.h"
-#include "lpf.h"
 #include "pid.h"
 #include "ramp.h"
 #include "shoot.h"
@@ -442,12 +441,14 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_ERR_DEG         12.0f
 #define S2_YAW_RAMP_ERR_MS          500U
 
-#define S2_YAW_POS_KP               6.0f
-#define S2_YAW_VEL_MAX_RAD_S        0.8f
-#define S2_YAW_VEL_KP               1.2f
-#define S2_YAW_VEL_KI               0.5f
-#define S2_YAW_CUR_MAX_A            1.5f
-#define S2_YAW_VEL_LPF_HZ           30.0f
+/* 012e38a 把 YAW 增益翻倍 + 30Hz 速度低通后，VOFA 录到 YAW 先失稳（±1.5A/±200~400deg/s），
+ * 再通过结构带动 PITCH 抖。先退回 5cbcb79 的稳定增益，仅把限流从 0.6A 提到 1.0A，
+ * 并保留“到位保持不触发跟随误差停”的修正；稳定后再逐级加硬。 */
+#define S2_YAW_POS_KP               3.0f
+#define S2_YAW_VEL_MAX_RAD_S        0.35f
+#define S2_YAW_VEL_KP               0.6f
+#define S2_YAW_VEL_KI               0.25f
+#define S2_YAW_CUR_MAX_A            1.0f
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 
@@ -480,7 +481,6 @@ typedef struct
     float    ramp_deg;
     uint32_t follow_err_ms;
     pid_t    vel_pid;
-    lpf_t    vel_lpf;
 } s2_yaw_ctrl_t;
 
 static motor_t         *s_gimbal_pitch = NULL;
@@ -580,7 +580,6 @@ static bool s2_yaw_stop(const char *why)
         s_gimbal_yaw->cmd = 0.0f;   /* 即使 motor_set 失败也要确保下一帧是 0A */
     }
     pid_reset(&s_s2_yaw.vel_pid);
-    lpf_reset(&s_s2_yaw.vel_lpf);
     LOG_W("yaw: stop (%s) -> 0A", why);
     return true;
 }
@@ -668,7 +667,6 @@ static bool s2_yaw_set_target(float deg)
         s_s2_yaw.ramp_deg = actual_deg;
         s_s2_yaw.follow_err_ms = 0U;
         pid_reset(&s_s2_yaw.vel_pid);
-    lpf_reset(&s_s2_yaw.vel_lpf);
         s_s2_yaw.active = true;
         s_s2_yaw.live = true;
         LOG_I("y: tgt=%ldmdeg from=%ldmdeg",
@@ -912,12 +910,15 @@ static void s2_restore_zero_task(void)
     s_s2_yaw.ramp_deg = 0.0f;
     s_s2_yaw.follow_err_ms = 0U;
     pid_reset(&s_s2_yaw.vel_pid);
-    lpf_reset(&s_s2_yaw.vel_lpf);
 
     s_world_zero_valid = true;
     s_restore_pending = false;
     LOG_I("gzero: restored flash zero (p=%ld y=%ld mrad)",
           to_milli(s_s2_pitch.zero_rad), to_milli(s_s2_yaw.zero_rad));
+
+    /* 上电恢复后直接进入零位保持，避免电源接通后 PITCH 因无力矩而垂落 */
+    (void)s2_yaw_set_target(0.0f);
+    (void)s2_pitch_set_target(0.0f, HAL_GetTick());
 }
 
 /**
@@ -970,7 +971,6 @@ static void cmd_gzero(void)
     s_s2_yaw.ramp_deg = 0.0f;
     s_s2_yaw.follow_err_ms = 0U;
     pid_reset(&s_s2_yaw.vel_pid);
-    lpf_reset(&s_s2_yaw.vel_lpf);
 
     s_world_zero_valid = true;
     LOG_I("gzero: yaw0=%ld pitch0=%ld mrad (world zero)",
@@ -983,6 +983,10 @@ static void cmd_gzero(void)
     {
         LOG_W("gzero: flash save FAILED (RAM zero valid only)");
     }
+
+    /* 写 Flash 期间已停两轴；保存完立即回到零位保持（否则 PITCH 会因无力矩垂落） */
+    (void)s2_yaw_set_target(0.0f);
+    (void)s2_pitch_set_target(0.0f, HAL_GetTick());
 }
 
 /**
@@ -1210,7 +1214,6 @@ static void gimbal_tick(uint32_t now_ms)
                 float vset;
                 float cur;
                 float err_deg;
-                float vel_meas;
                 bool  pid_bad;
                 bool  ramping;
 
@@ -1228,8 +1231,7 @@ static void gimbal_tick(uint32_t now_ms)
                 }
                 vset = s2_clamp(S2_YAW_POS_KP * perr_rad,
                                 -S2_YAW_VEL_MAX_RAD_S, S2_YAW_VEL_MAX_RAD_S);
-                vel_meas = lpf_update(&s_s2_yaw.vel_lpf, s_gimbal_yaw->state.vel_rad_s);
-                cur = pid_update(&s_s2_yaw.vel_pid, vset, vel_meas);
+                cur = pid_update(&s_s2_yaw.vel_pid, vset, s_gimbal_yaw->state.vel_rad_s);
                 err_deg = fabsf(s_s2_yaw.ramp_deg - actual_deg);
                 pid_bad = pid_fault(&s_s2_yaw.vel_pid);
 
@@ -2153,11 +2155,6 @@ void app_init(void)
         if (!pid_init(&s_s2_yaw.vel_pid, &yaw_cfg))
         {
             LOG_E("gimbal: yaw velocity PID init failed");
-        }
-        if (!lpf_init(&s_s2_yaw.vel_lpf, S2_YAW_VEL_LPF_HZ,
-                      1000.0f / (float)S2_TICK_MS))
-        {
-            LOG_E("gimbal: yaw velocity LPF init failed");
         }
     }
     g_ctrl_ticks   = 0U;

@@ -184,7 +184,7 @@ static void app_can_dbg_tick(uint32_t now_ms)
 #define CMD_LINE_MAX            40U
 #define TLM_PERIOD_MS           20U     /**< 50 Hz VOFA FireWater 遥测 */
 #define GO_DEFAULT_FRIC_RAD_S   800.0f  /**< 摩擦轮真实角速度：约 7680rpm，理论初速约 22m/s（待实测） */
-#define GO_DEFAULT_FEED_RAD_S   1.0f    /**< go 未设目标时的拨弹默认目标 */
+#define GO_DEFAULT_FEED_RAD_S   20.0f   /**< 8槽 ≈25.5发/s（30Hz 需 23.56） */
 
 #define TRIP_USER     (1UL << 0)   /**< 串口 estop */
 #define TRIP_OFFLINE  (1UL << 1)   /**< 从未收到反馈 / 反馈超时 */

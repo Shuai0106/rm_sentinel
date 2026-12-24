@@ -64,9 +64,9 @@ extern "C" {
 #define SHOOT_FRIC_READY_HOLD_RATIO     0.70f   /**< 拨弹中→继续保持的门槛 */
 
 /** 拨弹盘（输出轴转速） */
-#define SHOOT_FEED_VEL_MAX_RAD_S        3.0f    /**< 目标上限（约 1030 转子 rpm） */
+#define SHOOT_FEED_VEL_MAX_RAD_S        25.0f   /**< 8槽：25rad/s≈31.8发/s（25Hz需19.63，30Hz需23.56） */
 #define SHOOT_FEED_CURRENT_MAX_A        6.0f    /**< 电流限幅（配置表上限 10 A；5A 仍不动，最后试 6A） */
-#define SHOOT_FEED_ACCEL_RAD_S2         0.5f    /**< 目标斜坡：0→1 约 2 s */
+#define SHOOT_FEED_ACCEL_RAD_S2         20.0f   /**< 目标斜坡：0→24 约 1.2 s（原 0.5 太慢） */
 #define SHOOT_FEED_KP                   0.50f   /**< A / (rad/s) */
 #define SHOOT_FEED_KI                   0.8f    /**< A / (rad/s·s)（原 3.0 振荡，调小） */
 #define SHOOT_FEED_DEADBAND_RAD_S       0.01f

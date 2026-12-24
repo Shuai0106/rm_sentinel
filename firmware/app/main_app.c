@@ -411,7 +411,7 @@ static bool ctrl_recent(uint32_t now_ms)
  *  S2 单轴云台测试（PITCH / 小 YAW，最小实现）
  *
  *  与 S3 发射链的安全状态机独立：云台只在收到 p / y / aim 命令后才动作。
- *  共同：目标相对零位（首次 p/y 或 gzero 标定）；PITCH 初始包络 ±20°、
+ *  共同：目标相对零位（首次 p/y 或 gzero 标定）；PITCH 初始包络 ±45°、
  *        YAW 软件上限 ±3600°（滑环无限位，仅防失控）、8°/s 斜坡、
  *        过温/掉线/跟随误差自动停、gstop 立即停。
  *  PITCH：大然位置模式 set_angle（0x19），2 ms 一帧；停 = estop，
@@ -427,7 +427,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_RAMP_DEG_S               8.0f
 #define S2_RAMP_DEG_PER_TICK        (S2_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
-#define S2_PITCH_LIMIT_DEG          20.0f
+#define S2_PITCH_LIMIT_DEG          45.0f
 #define S2_YAW_LIMIT_DEG            3600.0f   /* 滑环无限制；软件防失控上限 ±10 圈 */
 #define S2_PITCH_RECOVER_MS         250U
 #define S2_FOLLOW_ERR_DEG           6.0f
@@ -656,7 +656,7 @@ static void cmd_pitch(const char *arg, uint32_t now_ms)
         (fabsf(deg) > S2_PITCH_LIMIT_DEG))
     {
         LOG_W("p: need -%ld..%ld deg",
-              to_milli(S2_PITCH_LIMIT_DEG), to_milli(S2_PITCH_LIMIT_DEG));
+              (long)S2_PITCH_LIMIT_DEG, (long)S2_PITCH_LIMIT_DEG);
         return;
     }
     (void)s2_pitch_set_target(deg, now_ms);
@@ -670,7 +670,7 @@ static void cmd_yaw(const char *arg)
         (fabsf(deg) > S2_YAW_LIMIT_DEG))
     {
         LOG_W("y: need -%ld..%ld deg",
-              to_milli(S2_YAW_LIMIT_DEG), to_milli(S2_YAW_LIMIT_DEG));
+              (long)S2_YAW_LIMIT_DEG, (long)S2_YAW_LIMIT_DEG);
         return;
     }
     (void)s2_yaw_set_target(deg);
@@ -1627,7 +1627,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("cmd: go|stop|shot|burst N [ms]|unjam|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
         LOG_I("gim: p/y <deg> joint | aim <yaw> <pitch> world | gzero | gstat | gstop");
-        LOG_I("gim: yaw limit +-3600, pitch limit +-20, ramp 8deg/s, base tilt 12deg");
+        LOG_I("gim: yaw limit +-3600, pitch limit +-45, ramp 8deg/s, base tilt 12deg");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {

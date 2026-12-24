@@ -433,8 +433,8 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
-#define S2_PITCH_RAMP_DEG_S         45.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
-#define S2_YAW_RAMP_DEG_S           30.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
+#define S2_PITCH_RAMP_DEG_S         30.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
+#define S2_YAW_RAMP_DEG_S           45.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          90.0f
@@ -445,14 +445,15 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_ERR_DEG         12.0f
 #define S2_YAW_RAMP_ERR_MS          1000U  /* 12°/s 提速后起步瞬时滞后会 >12° 约0.5s 后开始回落；500ms 会误停，改1s */
 
-/* 2026-12-24 22:36 成功录波（1b0f112，位置窗口估速，20deg/s）：yerr max8.16deg、
- * ycmd max343mA、yint max101mA，稳但仍慢；-82.4deg 斜坡4.1s，之后追了约1s。
- * 本步再统一放大1.5倍：Kp_pos 3->4.5、Kp_vel 0.6->0.9、vmax0.6->0.9rad/s、
- * YAW斜坡20->30deg/s（同样跟随lag≈6.7deg<12）；PITCH斜坡30->45deg/s。
- * 限流仍1.0A、Ki0.8/积分限幅0.4A、重力FF0.20A、斜坡FF0.05A不变。 */
-#define S2_YAW_POS_KP               4.5f
+/* 2026-12-24 22:39 录波（fc55690，30/45deg/s）：YAW30°成功，+54.7°→0用1.82s斜坡、约3s到<0.5°；
+ * yerr max7.75°、ycmd max326mA、yint -71mA，无振荡但仍不够快。
+ * PITCH45°出现抖动：perr max1.76°、pvel±153°/s、ptq1.8N·m → PITCH回退30°/s（perr≤0.87°那档）。
+ * YAW再进一档（新估速下首次到Kp6）：Kp_pos 4.5->6.0、Kp_vel 0.9->1.2、YAW斜坡30->45°/s；
+ * vmax保持0.9rad/s（52°/s）；限流1.0A、Ki0.8/积分限幅0.4A、重力FF0.20A、斜坡FF0.05A不变。
+ * 这相当于此前旧反馈bff033e的Kp6/1.2/45°，但现在是位置窗口估速+1A限流。 */
+#define S2_YAW_POS_KP               6.0f
 #define S2_YAW_VEL_MAX_RAD_S        0.9f
-#define S2_YAW_VEL_KP               0.9f
+#define S2_YAW_VEL_KP               1.2f
 #define S2_YAW_VEL_KI               0.8f
 #define S2_YAW_CUR_MAX_A            1.0f
 #define S2_YAW_INTEGRAL_MAX_A       0.4f

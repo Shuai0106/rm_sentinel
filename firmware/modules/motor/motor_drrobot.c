@@ -12,6 +12,7 @@
 
 #define DR_CMD_SYSTEM               0x08U
 #define DR_CMD_SET_ANGLE_MODE0      0x19U
+#define DR_CMD_SET_ANGLE_MODE1      0x1AU
 #define DR_CMD_READ_PROPERTY        0x1EU
 #define DR_CMD_WRITE_PROPERTY       0x1FU
 
@@ -137,6 +138,40 @@ static bool dr_send_set_angle(motor_t *m, float angle_deg)
 
     return s_tx(m->can_bus,
                 (uint16_t)(m->ctrl_id | DR_CMD_SET_ANGLE_MODE0),
+                data, 8U);
+}
+
+bool motor_drrobot_move_trapezoid(motor_t *m, float angle_rad,
+                                  float speed_rpm, float accel_rpm_s)
+{
+    uint8_t data[8];
+    float angle_deg;
+    float sf;
+    float af;
+    int32_t s_raw;
+    int32_t a_raw;
+
+    if ((m == NULL) || (s_tx == NULL) ||
+        (!isfinite(angle_rad)) || (!isfinite(speed_rpm)) ||
+        (!isfinite(accel_rpm_s)) || (speed_rpm <= 0.0f) || (accel_rpm_s <= 0.0f))
+    {
+        return false;
+    }
+    angle_deg = m->dir * angle_rad * DR_RAD_TO_DEG;
+    sf = fabsf(speed_rpm) / 0.01f;
+    af = fabsf(accel_rpm_s) / 0.01f;
+    if (sf > 32767.0f) sf = 32767.0f;
+    if (af > 32767.0f) af = 32767.0f;
+    s_raw = (int32_t)(sf + 0.5f);
+    a_raw = (int32_t)(af + 0.5f);
+    (void)memset(data, 0, sizeof(data));
+    dr_pack_f32(&data[0], angle_deg);
+    data[4] = (uint8_t)(s_raw & 0xFF);
+    data[5] = (uint8_t)((s_raw >> 8) & 0xFF);
+    data[6] = (uint8_t)(a_raw & 0xFF);
+    data[7] = (uint8_t)((a_raw >> 8) & 0xFF);
+    return s_tx(m->can_bus,
+                (uint16_t)(m->ctrl_id | DR_CMD_SET_ANGLE_MODE1),
                 data, 8U);
 }
 

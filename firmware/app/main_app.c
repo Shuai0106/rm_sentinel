@@ -437,6 +437,12 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_DEG_S           45.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
+#define S2_PITCH_TRAP_SPEED_DEG_S   30.0f    /* mode1 梯形：目标转速30deg/s (=5rpm) */
+#define S2_PITCH_TRAP_ACCEL_DEG_S2  120.0f   /* 启停加速度120deg/s^2 (=20rpm/s) */
+#define S2_PITCH_TRAP_MIN_DEG       1.0f     /* 距离>1deg走mode1；小修仍mode0流式 */
+#define S2_PITCH_TRAP_DONE_DEG      0.4f     /* 剩余<0.4deg回mode0保持 */
+#define S2_PITCH_TRAP_GRACE_MS      500U     /* 500ms还没动>0.2deg则mode1可能不被接受→自动回退mode0 */
+#define S2_PITCH_TRAP_TIMEOUT_MS    10000U
 #define S2_PITCH_LIMIT_DEG          90.0f
 #define S2_YAW_LIMIT_DEG            3600.0f   /* 滑环无限制；软件防失控上限 ±10 圈 */
 #define S2_PITCH_RECOVER_MS         250U
@@ -480,6 +486,11 @@ typedef struct
     float    target_deg;
     float    ramp_deg;
     uint32_t follow_err_ms;
+    bool     trap_active;
+    bool     trap_fallback;
+    float    trap_target_deg;
+    float    trap_start_actual_deg;
+    uint32_t trap_start_ms;
 } s2_pitch_ctrl_t;
 
 typedef struct
@@ -607,6 +618,7 @@ static bool s2_pitch_stop(const char *why)
     s_s2_pitch.active = false;
     s_s2_pitch.recovering = false;
     s_s2_pitch.follow_err_ms = 0U;
+    s_s2_pitch.trap_active = false;
     LOG_W("pitch: stop (%s) -> estop; p again=recover", why);
     return true;
 }
@@ -669,6 +681,7 @@ static bool s2_pitch_set_target(float deg, uint32_t now_ms)
     {
         s_s2_pitch.ramp_deg = actual_deg;
         s_s2_pitch.follow_err_ms = 0U;
+        s_s2_pitch.trap_active = false;
         s_s2_pitch.recovering = true;
         s_s2_pitch.recover_at_ms = now_ms + S2_PITCH_RECOVER_MS;
         s_s2_pitch.active = true;
@@ -1222,32 +1235,109 @@ static void gimbal_tick(uint32_t now_ms)
         {
             float actual_deg =
                 (s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG;
-            float err_deg;
 
-            s_s2_pitch.ramp_deg = ramp_limit(s_s2_pitch.ramp_deg,
-                                             s_s2_pitch.target_deg,
-                                             S2_PITCH_RAMP_DEG_PER_TICK,
-                                             S2_PITCH_RAMP_DEG_PER_TICK);
-            err_deg = fabsf(s_s2_pitch.ramp_deg - actual_deg);
-
-            if ((!motor_set(s_gimbal_pitch,
-                            s_s2_pitch.zero_rad +
-                            s_s2_pitch.ramp_deg * S2_DEG_TO_RAD)) ||
-                (motor_drrobot_flush() == 0U))
+            if (s_s2_pitch.trap_active)
             {
-                (void)s2_pitch_stop("apply");
-            }
-            else if (err_deg > S2_FOLLOW_ERR_DEG)
-            {
-                s_s2_pitch.follow_err_ms += S2_TICK_MS;
-                if (s_s2_pitch.follow_err_ms >= S2_FOLLOW_ERR_MS)
+                /* 目标在梯形运动中变了：重新按新目标发mode1 */
+                if (fabsf(s_s2_pitch.target_deg - s_s2_pitch.trap_target_deg) > 0.01f)
                 {
-                    (void)s2_pitch_stop("follow err");
+                    if (motor_drrobot_move_trapezoid(
+                            s_gimbal_pitch,
+                            s_s2_pitch.zero_rad + s_s2_pitch.target_deg * S2_DEG_TO_RAD,
+                            S2_PITCH_TRAP_SPEED_DEG_S / 6.0f,
+                            S2_PITCH_TRAP_ACCEL_DEG_S2 / 6.0f))
+                    {
+                        s_s2_pitch.trap_target_deg = s_s2_pitch.target_deg;
+                        s_s2_pitch.trap_start_actual_deg = actual_deg;
+                        s_s2_pitch.trap_start_ms = now_ms;
+                    }
+                    else
+                    {
+                        s_s2_pitch.trap_active = false;
+                        s_s2_pitch.trap_fallback = true;
+                        s_s2_pitch.ramp_deg = actual_deg;
+                        s_s2_pitch.follow_err_ms = 0U;
+                    }
+                }
+                if (s_s2_pitch.trap_active)
+                {
+                    float remaining = fabsf(s_s2_pitch.target_deg - actual_deg);
+                    uint32_t elapsed = now_ms - s_s2_pitch.trap_start_ms;
+                    s_s2_pitch.ramp_deg = s_s2_pitch.target_deg;
+                    if (remaining <= S2_PITCH_TRAP_DONE_DEG)
+                    {
+                        s_s2_pitch.trap_active = false;
+                        s_s2_pitch.follow_err_ms = 0U;
+                    }
+                    else if ((elapsed >= S2_PITCH_TRAP_GRACE_MS) &&
+                             (fabsf(actual_deg - s_s2_pitch.trap_start_actual_deg) < 0.2f))
+                    {
+                        /* mode1没被接受/没动：自动回退 mode0 流式斜坡（从当前实际位置） */
+                        s_s2_pitch.trap_active = false;
+                        s_s2_pitch.trap_fallback = true;
+                        s_s2_pitch.ramp_deg = actual_deg;
+                        s_s2_pitch.follow_err_ms = 0U;
+                    }
+                    else if (elapsed >= S2_PITCH_TRAP_TIMEOUT_MS)
+                    {
+                        (void)s2_pitch_stop("pitch move timeout");
+                    }
                 }
             }
-            else
+
+            if (!s_s2_pitch.trap_active && !s_s2_pitch.trap_fallback &&
+                (fabsf(s_s2_pitch.target_deg - actual_deg) > S2_PITCH_TRAP_MIN_DEG))
             {
-                s_s2_pitch.follow_err_ms = 0U;
+                /* 大段移动：mode1(0x1A) 梯形轨迹，给绝对目标角 + 30deg/s + 120deg/s^2 */
+                if (motor_drrobot_move_trapezoid(
+                        s_gimbal_pitch,
+                        s_s2_pitch.zero_rad + s_s2_pitch.target_deg * S2_DEG_TO_RAD,
+                        S2_PITCH_TRAP_SPEED_DEG_S / 6.0f,
+                        S2_PITCH_TRAP_ACCEL_DEG_S2 / 6.0f))
+                {
+                    s_s2_pitch.trap_active = true;
+                    s_s2_pitch.trap_target_deg = s_s2_pitch.target_deg;
+                    s_s2_pitch.trap_start_actual_deg = actual_deg;
+                    s_s2_pitch.trap_start_ms = now_ms;
+                    s_s2_pitch.ramp_deg = s_s2_pitch.target_deg;
+                    s_s2_pitch.follow_err_ms = 0U;
+                }
+                else
+                {
+                    s_s2_pitch.trap_fallback = true;
+                }
+            }
+
+            if (!s_s2_pitch.trap_active)
+            {
+                /* mode0 fallback / 小距离修正：原有20deg/s流式斜坡 */
+                float err_deg;
+
+                s_s2_pitch.ramp_deg = ramp_limit(s_s2_pitch.ramp_deg,
+                                                 s_s2_pitch.target_deg,
+                                                 S2_PITCH_RAMP_DEG_PER_TICK,
+                                                 S2_PITCH_RAMP_DEG_PER_TICK);
+                err_deg = fabsf(s_s2_pitch.ramp_deg - actual_deg);
+
+                if ((!motor_set(s_gimbal_pitch,
+                                s_s2_pitch.zero_rad +
+                                s_s2_pitch.ramp_deg * S2_DEG_TO_RAD)) ||
+                    (motor_drrobot_flush() == 0U))
+                {
+                    (void)s2_pitch_stop("apply");
+                }
+                else if (err_deg > S2_FOLLOW_ERR_DEG)
+                {
+                    s_s2_pitch.follow_err_ms += S2_TICK_MS;
+                    if (s_s2_pitch.follow_err_ms >= S2_FOLLOW_ERR_MS)
+                    {
+                        (void)s2_pitch_stop("follow err");
+                    }
+                }
+                else
+                {
+                    s_s2_pitch.follow_err_ms = 0U;
+                }
             }
         }
     }

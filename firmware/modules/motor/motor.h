@@ -135,6 +135,7 @@ struct motor
     const motor_ops_t *ops;
 
     float              cmd;         /**< 最近一次下发的目标（已限幅），供驱动打包时读取 */
+    float              dr_ff_speed_rpm; /**< 大然 position feedforward speed (mode2), 0=mode0 */
 
     /* MIT 模式附加量（由 motor_set_mit 写入，驱动打包时读取） */
     float              mit_vel_rad_s;

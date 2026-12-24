@@ -120,6 +120,13 @@ bool motor_drrobot_set_closed_loop(motor_t *m);
  */
 bool motor_drrobot_recover(motor_t *m);
 
+/**
+ * @brief 位置模式速度前馈（mode2, cmd 0x1B）；rpm 有符号，0 表示回 mode0
+ * @note  SDK: presetAngle mode2 cmd=0x1B, bytes[4..5]=speed(rpm*100) int16,
+ *        bytes[6..7]=torque_ff(Nm*100) int16。此处只给速度前馈，torque_ff=0。
+ */
+bool motor_drrobot_set_ff_speed(motor_t *m, float rpm);
+
 #ifdef __cplusplus
 }
 #endif

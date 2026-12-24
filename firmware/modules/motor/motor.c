@@ -76,6 +76,7 @@ void motor_init_defaults(motor_t *m, const char *name, motor_kind_t kind,
     m->timeout_ms  = MOTOR_DEFAULT_TIMEOUT_MS;
     m->ops         = NULL;
     m->cmd         = 0.0f;
+    m->dr_ff_speed_rpm = 0.0f;
     m->mit_vel_rad_s = 0.0f;
     m->mit_kp        = 0.0f;
     m->mit_kd        = 0.0f;

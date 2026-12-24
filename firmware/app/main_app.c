@@ -183,7 +183,7 @@ static void app_can_dbg_tick(uint32_t now_ms)
 #define SHOOT_MOTOR_COUNT       3U
 #define CMD_LINE_MAX            40U
 #define TLM_PERIOD_MS           20U     /**< 50 Hz VOFA FireWater 遥测 */
-#define GO_DEFAULT_FRIC_RAD_S   20.0f   /**< go 未设目标时的摩擦轮默认目标 */
+#define GO_DEFAULT_FRIC_RAD_S   800.0f  /**< 摩擦轮真实角速度：约 7680rpm，理论初速约 22m/s（待实测） */
 #define GO_DEFAULT_FEED_RAD_S   1.0f    /**< go 未设目标时的拨弹默认目标 */
 
 #define TRIP_USER     (1UL << 0)   /**< 串口 estop */
@@ -850,7 +850,7 @@ static bool ensure_armed(uint32_t now_ms)
     return (g_safety_state == SAFETY_ARMED);
 }
 
-/** 未设置有效目标时用默认 f20 / t1 */
+/** 未设置有效目标时用默认摩擦轮速度 / t1 */
 static void prepare_shot_targets(void)
 {
     if (g_shoot.fric_target_rad_s < SHOOT_FRIC_READY_MIN_RAD_S)
@@ -935,7 +935,7 @@ static void cmd_burst(const char *arg, uint32_t now_ms)
 }
 
 /**
- * @brief 一键发射：arm（若未使能）→ 目标为 0 时用默认 f20/t1 → fire on
+ * @brief 一键发射：arm（若未使能）→ 目标为 0 时用默认摩擦轮目标/t1 → fire on
  * @note  同样经过 arm 的健康检查和拨弹互锁；TRIPPED 时必须先 clear。
  *        已有非零目标时保留（例如先 f 25 再 go）；stop/disarm 仍是一键停。
  */

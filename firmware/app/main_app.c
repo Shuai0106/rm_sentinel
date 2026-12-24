@@ -205,6 +205,7 @@ typedef enum
 
 /* 故意不用 static：串口 stat 能看，SWD 也能按符号名直接读 */
 volatile uint32_t g_ctrl_ticks    = 0U;   /**< 1 kHz 控制拍计数 */
+volatile uint32_t g_gimbal_ticks  = 0U;   /**< S2 500 Hz 云台控制拍计数（遥测 gt 列） */
 volatile uint32_t g_safety_state  = SAFETY_DISARMED;
 volatile uint32_t g_trip_reasons  = 0U;
 shoot_t           g_shoot;
@@ -441,15 +442,16 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_RAMP_ERR_DEG         12.0f
 #define S2_YAW_RAMP_ERR_MS          500U
 
-/* 012e38a 把 YAW 增益翻倍 + 30Hz 速度低通后，VOFA 录到 YAW 先失稳（±1.5A/±200~400deg/s），
- * 再通过结构带动 PITCH 抖。先退回 5cbcb79 的稳定增益，仅把限流从 0.6A 提到 1.0A，
- * 并保留“到位保持不触发跟随误差停”的修正；稳定后再逐级加硬。 */
-#define S2_YAW_POS_KP               3.0f
+/* VOFA 录波结论：012e38a 增益翻倍+低通时 YAW 0.65s 失稳；505c8c3 增益回退仍 4.2s 失稳；
+ * 56cabce 加 FF+降 Ki 后 yint 只有 -30~0mA、仍 4.0s 失稳且 ycmd 打满 ±1A ->
+ * 主因是比例增益/相位裕度不足（不是积分）。本轮把 Kp_pos 3->1.5、Kp_vel 0.6->0.3，
+ * 且由 56cabce 录波稳定段平均 ycmd≈0.09A 把 FF 0.18->0.10A；保留 Ki0.05/限流1.0A。 */
+#define S2_YAW_POS_KP               1.5f
 #define S2_YAW_VEL_MAX_RAD_S        0.35f
-#define S2_YAW_VEL_KP               0.6f
+#define S2_YAW_VEL_KP               0.3f
 #define S2_YAW_VEL_KI               0.05f
 #define S2_YAW_CUR_MAX_A            1.0f
-#define S2_YAW_FF_A                 0.18f   /* 8deg/s 斜坡时克服摩擦的前馈电流（由 21:32 录波稳定段 ycur≈0.16~0.19A 估计） */
+#define S2_YAW_FF_A                 0.10f   /* 8deg/s 斜坡时克服摩擦的前馈电流（由 21:38 录波 ycmd≈0.09A 估计；原0.18过大） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
 #define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
 
@@ -1140,6 +1142,7 @@ static void gimbal_tick(uint32_t now_ms)
     }
     s_gimbal_have_last = true;
     s_gimbal_last_ms = now_ms;
+    g_gimbal_ticks++;
 
     /* ------------------------------ PITCH ------------------------------ */
     if (s_s2_pitch.active)
@@ -1280,7 +1283,7 @@ static void gimbal_tick(uint32_t now_ms)
 /**
  * @brief 云台 100 Hz VOFA FireWater CSV（shoot 非 ARMED 且云台 active 时自动发）
  * @note  列：ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,
- *             yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint
+ *             yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint,gt
  *        p/y 角度 mdeg、速度 mdeg/s、力矩 mNm、电流 mA、温度 ℃。
  *        pst: 0=IDLE,1=RECOVER,2=RUN；yst: 0=IDLE,2=RUN。
  *        与 S3 的 21 列 ARMED 遥测互斥，避免两种列数混在 VOFA 里。
@@ -1326,7 +1329,7 @@ static void app_gimbal_telemetry_tick(uint32_t now_ms)
     y_err_deg = s_s2_yaw.ramp_deg - y_rel_deg;
 
     n = snprintf(s_gim_tlm_buf, sizeof(s_gim_tlm_buf),
-                 "%lu,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                 "%lu,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%lu\n",
                  (unsigned long)now_ms, p_state,
                  to_milli(s_s2_pitch.target_deg),
                  to_milli(s_s2_pitch.ramp_deg),
@@ -1344,7 +1347,8 @@ static void app_gimbal_telemetry_tick(uint32_t now_ms)
                  (long)(s_gimbal_yaw->state.temp_c + 0.5f),
                  to_milli(y_err_deg),
                  to_milli(s_gimbal_yaw->cmd),
-                 to_milli(s_s2_yaw.vel_pid.integral));
+                 to_milli(s_s2_yaw.vel_pid.integral),
+                 (unsigned long)g_gimbal_ticks);
     if (n > 0)
     {
         (void)uart_debug_write((const uint8_t *)s_gim_tlm_buf, (uint16_t)n, 0U);
@@ -1951,7 +1955,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("gim: p/y <deg> joint | aim <yaw> <pitch> world | gzero | gstat | gstop");
         LOG_I("gim: yaw limit +-3600, pitch limit +-90, ramp 8deg/s, base tilt 12deg");
         LOG_I("gim: gzero saves zero to flash; boot restores (aim 0 0 -> saved pose)");
-        LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint");
+        LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint,gt");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -2168,6 +2172,7 @@ void app_init(void)
         }
     }
     g_ctrl_ticks   = 0U;
+    g_gimbal_ticks = 0U;
     g_safety_state = SAFETY_DISARMED;
     g_trip_reasons = 0U;
     s_ctrl_last_ms = 0U;

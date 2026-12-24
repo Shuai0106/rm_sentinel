@@ -65,7 +65,7 @@ extern "C" {
 
 /** 拨弹盘（输出轴转速） */
 #define SHOOT_FEED_VEL_MAX_RAD_S        25.0f   /**< 8槽：25rad/s≈31.8发/s（25Hz需19.63，30Hz需23.56） */
-#define SHOOT_FEED_CURRENT_MAX_A        6.0f    /**< 电流限幅（配置表上限 10 A；5A 仍不动，最后试 6A） */
+#define SHOOT_FEED_CURRENT_MAX_A        10.0f   /**< 高速连续拨弹用到 C610 上限 10 A（t15 时 6A 多次饱和） */
 #define SHOOT_FEED_ACCEL_RAD_S2         20.0f   /**< 目标斜坡：0→24 约 1.2 s（原 0.5 太慢） */
 #define SHOOT_FEED_KP                   0.50f   /**< A / (rad/s) */
 #define SHOOT_FEED_KI                   0.8f    /**< A / (rad/s·s)（原 3.0 振荡，调小） */

@@ -22,6 +22,8 @@
 #include "motor_drrobot.h"
 #include "motor_mgr.h"
 #include "motor_config.h"
+#include "pid.h"
+#include "ramp.h"
 #include "shoot.h"
 #include "uart_drv.h"
 
@@ -175,7 +177,7 @@ static void app_can_dbg_tick(uint32_t now_ms)
  *  - 串口 arm 才进入 ARMED；arm 前要求三个电机都有反馈且在线、温度正常。
  *  - ARMED 中任一路掉线 / 过温 / 控制拍迟到 / 数据非法 -> TRIPPED（锁存），
  *    当拍电流清零，必须 clear 再 arm。
- *  - 只发 0x200 一帧（三个槽位），不驱动小 YAW。
+ *  - 只发 0x200 一帧（三个槽位），不碰小 YAW；小 YAW 由独立的 S2 单轴测试控制。
  * ========================================================================== */
 
 #define CTRL_MAX_GAP_MS         1U      /**< 相邻控制拍间隔 >1 ms 判迟到 */
@@ -405,6 +407,426 @@ static bool ctrl_recent(uint32_t now_ms)
     return s_ctrl_have_last && ((uint32_t)(now_ms - s_ctrl_last_ms) <= CTRL_MAX_GAP_MS);
 }
 
+/* ==========================================================================
+ *  S2 单轴云台测试（PITCH / 小 YAW，最小实现）
+ *
+ *  与 S3 发射链的安全状态机独立：云台只在收到 p / y 命令后才动作。
+ *  共同：目标相对“首次命令时的位置”为零位；初始测试包络 ±20°（不是机械极限）、
+ *        8°/s 斜坡、过温/掉线/跟随误差自动停、gstop 立即停。
+ *  PITCH：大然位置模式 set_angle（0x19），2 ms 一帧；停 = estop，
+ *         再次 p 时先 recover，等 250 ms 再开始发 set_angle。
+ *  小 YAW：GM6020 0x1FE 电流模式，外部 位置P -> 速度PI -> 电流（初始 ±0.6A），
+ *         2 ms 一帧；停 = 0A（只要发过 0x1FE，就持续发 0A 帧，避免残留指令）。
+ * ========================================================================== */
+#define S2_TICK_MS                  2U
+#define S2_TEMP_LIMIT_C             70.0f
+#define S2_RAMP_DEG_S               8.0f
+#define S2_RAMP_DEG_PER_TICK        (S2_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
+#define S2_PITCH_LIMIT_DEG          20.0f
+#define S2_YAW_LIMIT_DEG            20.0f
+#define S2_PITCH_RECOVER_MS         250U
+#define S2_FOLLOW_ERR_DEG           6.0f
+#define S2_FOLLOW_ERR_MS            500U
+
+#define S2_YAW_POS_KP               3.0f
+#define S2_YAW_VEL_MAX_RAD_S        0.35f
+#define S2_YAW_VEL_KP               0.6f
+#define S2_YAW_VEL_KI               0.25f
+#define S2_YAW_CUR_MAX_A            0.6f
+#define S2_YAW_POS_DEADBAND_RAD     0.0015f
+#define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
+
+#define S2_RAD_TO_DEG               57.2957795131f
+#define S2_DEG_TO_RAD               0.01745329252f
+
+typedef struct
+{
+    bool     active;
+    bool     recovering;
+    uint32_t recover_at_ms;
+    bool     zero_valid;
+    float    zero_rad;
+    float    target_deg;
+    float    ramp_deg;
+    uint32_t follow_err_ms;
+} s2_pitch_ctrl_t;
+
+typedef struct
+{
+    bool     active;
+    bool     live;
+    bool     zero_valid;
+    float    zero_rad;
+    float    target_deg;
+    float    ramp_deg;
+    uint32_t follow_err_ms;
+    pid_t    vel_pid;
+} s2_yaw_ctrl_t;
+
+static motor_t         *s_gimbal_pitch = NULL;
+static motor_t         *s_gimbal_yaw   = NULL;
+static s2_pitch_ctrl_t  s_s2_pitch;
+static s2_yaw_ctrl_t    s_s2_yaw;
+static uint32_t         s_gimbal_last_ms = 0U;
+static bool             s_gimbal_have_last = false;
+
+static bool parse_float_value(const char *s, float *out);
+
+static float s2_clamp(float v, float lo, float hi)
+{
+    if (v < lo)
+    {
+        return lo;
+    }
+    if (v > hi)
+    {
+        return hi;
+    }
+    return v;
+}
+
+static const char *s2_axis_problem(const motor_t *m)
+{
+    if ((m == NULL) || (m->ops == NULL))
+    {
+        return "no motor";
+    }
+    if ((!m->state.primed) || (!m->state.online))
+    {
+        return "offline";
+    }
+    if ((!isfinite(m->state.pos_rad)) || (!isfinite(m->state.vel_rad_s)) ||
+        (!isfinite(m->state.temp_c)))
+    {
+        return "bad data";
+    }
+    if (m->state.temp_c >= S2_TEMP_LIMIT_C)
+    {
+        return "over temp";
+    }
+    return NULL;
+}
+
+static bool s2_pitch_stop(const char *why)
+{
+    if (!s_s2_pitch.active)
+    {
+        return false;
+    }
+    if (s_gimbal_pitch != NULL)
+    {
+        (void)motor_drrobot_estop(s_gimbal_pitch);
+    }
+    s_s2_pitch.active = false;
+    s_s2_pitch.recovering = false;
+    s_s2_pitch.follow_err_ms = 0U;
+    LOG_W("pitch: stop (%s) -> estop; p again=recover", why);
+    return true;
+}
+
+static bool s2_yaw_stop(const char *why)
+{
+    if (!s_s2_yaw.active)
+    {
+        return false;
+    }
+    s_s2_yaw.active = false;
+    s_s2_yaw.follow_err_ms = 0U;
+    if (s_gimbal_yaw != NULL)
+    {
+        (void)motor_set(s_gimbal_yaw, 0.0f);
+        s_gimbal_yaw->cmd = 0.0f;   /* 即使 motor_set 失败也要确保下一帧是 0A */
+    }
+    pid_reset(&s_s2_yaw.vel_pid);
+    LOG_W("yaw: stop (%s) -> 0A", why);
+    return true;
+}
+
+static bool gimbal_stop_all(const char *why)
+{
+    bool any = false;
+
+    if (s2_pitch_stop(why))
+    {
+        any = true;
+    }
+    if (s2_yaw_stop(why))
+    {
+        any = true;
+    }
+    return any;
+}
+
+static void cmd_pitch(const char *arg, uint32_t now_ms)
+{
+    float       deg;
+    float       actual_deg;
+    const char *problem;
+
+    if ((arg == NULL) || (!parse_float_value(arg, &deg)) ||
+        (fabsf(deg) > S2_PITCH_LIMIT_DEG))
+    {
+        LOG_W("p: need -%ld..%ld deg",
+              to_milli(S2_PITCH_LIMIT_DEG), to_milli(S2_PITCH_LIMIT_DEG));
+        return;
+    }
+    problem = s2_axis_problem(s_gimbal_pitch);
+    if (problem != NULL)
+    {
+        LOG_W("p: pitch not ready (%s)", problem);
+        return;
+    }
+    if (!s_s2_pitch.zero_valid)
+    {
+        s_s2_pitch.zero_rad = s_gimbal_pitch->state.pos_rad;
+        s_s2_pitch.zero_valid = true;
+        LOG_I("pitch: zero = %ld mrad (current)", to_milli(s_s2_pitch.zero_rad));
+    }
+    s_s2_pitch.target_deg = deg;
+    actual_deg = (s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG;
+
+    if (!s_s2_pitch.active)
+    {
+        s_s2_pitch.ramp_deg = actual_deg;
+        s_s2_pitch.follow_err_ms = 0U;
+        s_s2_pitch.recovering = true;
+        s_s2_pitch.recover_at_ms = now_ms + S2_PITCH_RECOVER_MS;
+        s_s2_pitch.active = true;
+        if (!motor_drrobot_recover(s_gimbal_pitch))
+        {
+            s_s2_pitch.active = false;
+            s_s2_pitch.recovering = false;
+            LOG_W("p: recover tx failed");
+            return;
+        }
+        LOG_I("p: tgt=%ldmdeg from=%ldmdeg recover=%ums",
+              to_milli(deg), to_milli(actual_deg), (unsigned)S2_PITCH_RECOVER_MS);
+    }
+    else
+    {
+        LOG_I("p: tgt=%ldmdeg ramp=%ldmdeg",
+              to_milli(deg), to_milli(s_s2_pitch.ramp_deg));
+    }
+}
+
+static void cmd_yaw(const char *arg)
+{
+    float       deg;
+    float       actual_deg;
+    const char *problem;
+
+    if ((arg == NULL) || (!parse_float_value(arg, &deg)) ||
+        (fabsf(deg) > S2_YAW_LIMIT_DEG))
+    {
+        LOG_W("y: need -%ld..%ld deg",
+              to_milli(S2_YAW_LIMIT_DEG), to_milli(S2_YAW_LIMIT_DEG));
+        return;
+    }
+    problem = s2_axis_problem(s_gimbal_yaw);
+    if (problem != NULL)
+    {
+        LOG_W("y: yaw not ready (%s)", problem);
+        return;
+    }
+    if (!s_s2_yaw.zero_valid)
+    {
+        s_s2_yaw.zero_rad = s_gimbal_yaw->state.pos_rad;
+        s_s2_yaw.zero_valid = true;
+        LOG_I("yaw: zero = %ld mrad (current)", to_milli(s_s2_yaw.zero_rad));
+    }
+    s_s2_yaw.target_deg = deg;
+    actual_deg = (s_gimbal_yaw->state.pos_rad - s_s2_yaw.zero_rad) * S2_RAD_TO_DEG;
+
+    if (!s_s2_yaw.active)
+    {
+        s_s2_yaw.ramp_deg = actual_deg;
+        s_s2_yaw.follow_err_ms = 0U;
+        pid_reset(&s_s2_yaw.vel_pid);
+        s_s2_yaw.active = true;
+        s_s2_yaw.live = true;
+        LOG_I("y: tgt=%ldmdeg from=%ldmdeg",
+              to_milli(deg), to_milli(actual_deg));
+    }
+    else
+    {
+        LOG_I("y: tgt=%ldmdeg ramp=%ldmdeg",
+              to_milli(deg), to_milli(s_s2_yaw.ramp_deg));
+    }
+}
+
+static void cmd_gstat(void)
+{
+    if (s_gimbal_pitch != NULL)
+    {
+        float rel = s_s2_pitch.zero_valid
+                  ? ((s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG)
+                  : 0.0f;
+
+        LOG_I("gim p: %s pos=%ldmdeg vel=%ldmdeg/s tq=%ldmNm T=%ldC on=%u",
+              s_s2_pitch.active ? (s_s2_pitch.recovering ? "RECOVER" : "RUN") : "IDLE",
+              to_milli(rel),
+              to_milli(s_gimbal_pitch->state.vel_rad_s * S2_RAD_TO_DEG),
+              to_milli(s_gimbal_pitch->state.torque_nm),
+              (long)(s_gimbal_pitch->state.temp_c + 0.5f),
+              (unsigned)s_gimbal_pitch->state.online);
+    }
+    if (s_gimbal_yaw != NULL)
+    {
+        float rel = s_s2_yaw.zero_valid
+                  ? ((s_gimbal_yaw->state.pos_rad - s_s2_yaw.zero_rad) * S2_RAD_TO_DEG)
+                  : 0.0f;
+
+        LOG_I("gim y: %s pos=%ldmdeg vel=%ldmdeg/s cur=%ldmA T=%ldC on=%u",
+              s_s2_yaw.active ? "RUN" : "IDLE",
+              to_milli(rel),
+              to_milli(s_gimbal_yaw->state.vel_rad_s * S2_RAD_TO_DEG),
+              to_milli(s_gimbal_yaw->state.current_a),
+              (long)(s_gimbal_yaw->state.temp_c + 0.5f),
+              (unsigned)s_gimbal_yaw->state.online);
+    }
+}
+
+/**
+ * @brief S2 单轴云台周期拍：2 ms 一次（PITCH 500 Hz set_angle / 小 YAW 500 Hz 0x1FE）
+ * @note  放在 1 kHz control_step 之后、同一主循环里；不动 S3 的 0x200 帧。
+ */
+static void gimbal_tick(uint32_t now_ms)
+{
+    if (s_gimbal_have_last &&
+        ((uint32_t)(now_ms - s_gimbal_last_ms) < S2_TICK_MS))
+    {
+        return;
+    }
+    s_gimbal_have_last = true;
+    s_gimbal_last_ms = now_ms;
+
+    /* ------------------------------ PITCH ------------------------------ */
+    if (s_s2_pitch.active)
+    {
+        const char *problem = s2_axis_problem(s_gimbal_pitch);
+
+        if (problem != NULL)
+        {
+            (void)s2_pitch_stop(problem);
+        }
+        else if (s_s2_pitch.recovering)
+        {
+            if ((int32_t)(now_ms - s_s2_pitch.recover_at_ms) >= 0)
+            {
+                s_s2_pitch.recovering = false;
+                s_s2_pitch.ramp_deg =
+                    (s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG;
+                s_s2_pitch.follow_err_ms = 0U;
+                LOG_I("pitch: recovered, ramp from %ldmdeg",
+                      to_milli(s_s2_pitch.ramp_deg));
+            }
+        }
+        else
+        {
+            float actual_deg =
+                (s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad) * S2_RAD_TO_DEG;
+            float err_deg;
+
+            s_s2_pitch.ramp_deg = ramp_limit(s_s2_pitch.ramp_deg,
+                                             s_s2_pitch.target_deg,
+                                             S2_RAMP_DEG_PER_TICK,
+                                             S2_RAMP_DEG_PER_TICK);
+            err_deg = fabsf(s_s2_pitch.ramp_deg - actual_deg);
+
+            if ((!motor_set(s_gimbal_pitch,
+                            s_s2_pitch.zero_rad +
+                            s_s2_pitch.ramp_deg * S2_DEG_TO_RAD)) ||
+                (motor_drrobot_flush() == 0U))
+            {
+                (void)s2_pitch_stop("apply");
+            }
+            else if (err_deg > S2_FOLLOW_ERR_DEG)
+            {
+                s_s2_pitch.follow_err_ms += S2_TICK_MS;
+                if (s_s2_pitch.follow_err_ms >= S2_FOLLOW_ERR_MS)
+                {
+                    (void)s2_pitch_stop("follow err");
+                }
+            }
+            else
+            {
+                s_s2_pitch.follow_err_ms = 0U;
+            }
+        }
+    }
+
+    /* ------------------------------ 小 YAW ------------------------------ */
+    if (s_s2_yaw.live)
+    {
+        if (s_s2_yaw.active)
+        {
+            const char *problem = s2_axis_problem(s_gimbal_yaw);
+
+            if (problem != NULL)
+            {
+                (void)s2_yaw_stop(problem);
+            }
+            else
+            {
+                float actual_deg =
+                    (s_gimbal_yaw->state.pos_rad - s_s2_yaw.zero_rad) * S2_RAD_TO_DEG;
+                float perr_rad;
+                float vset;
+                float cur;
+                float err_deg;
+                bool  pid_bad;
+
+                s_s2_yaw.ramp_deg = ramp_limit(s_s2_yaw.ramp_deg,
+                                               s_s2_yaw.target_deg,
+                                               S2_RAMP_DEG_PER_TICK,
+                                               S2_RAMP_DEG_PER_TICK);
+                perr_rad = (s_s2_yaw.zero_rad +
+                            s_s2_yaw.ramp_deg * S2_DEG_TO_RAD) -
+                           s_gimbal_yaw->state.pos_rad;
+                if (fabsf(perr_rad) < S2_YAW_POS_DEADBAND_RAD)
+                {
+                    perr_rad = 0.0f;
+                }
+                vset = s2_clamp(S2_YAW_POS_KP * perr_rad,
+                                -S2_YAW_VEL_MAX_RAD_S, S2_YAW_VEL_MAX_RAD_S);
+                cur = pid_update(&s_s2_yaw.vel_pid, vset, s_gimbal_yaw->state.vel_rad_s);
+                err_deg = fabsf(s_s2_yaw.ramp_deg - actual_deg);
+                pid_bad = pid_fault(&s_s2_yaw.vel_pid);
+
+                if (pid_bad || (!motor_set(s_gimbal_yaw, cur)))
+                {
+                    (void)s2_yaw_stop(pid_bad ? "pid fault" : "apply");
+                }
+                else if (err_deg > S2_FOLLOW_ERR_DEG)
+                {
+                    s_s2_yaw.follow_err_ms += S2_TICK_MS;
+                    if (s_s2_yaw.follow_err_ms >= S2_FOLLOW_ERR_MS)
+                    {
+                        (void)s2_yaw_stop("follow err");
+                    }
+                }
+                else
+                {
+                    s_s2_yaw.follow_err_ms = 0U;
+                }
+            }
+        }
+
+        if (!s_s2_yaw.active)
+        {
+            (void)motor_set(s_gimbal_yaw, 0.0f);
+            s_gimbal_yaw->cmd = 0.0f;
+        }
+
+        {
+            const motor_t *sel[1];
+
+            sel[0] = s_gimbal_yaw;
+            (void)motor_dji_flush_selected(sel, 1U);
+        }
+    }
+}
+
 /* ------------------------------ 串口命令处理 ------------------------------ */
 
 static void cmd_arm(uint32_t now_ms)
@@ -443,6 +865,8 @@ static void cmd_arm(uint32_t now_ms)
 
 static void cmd_disarm(void)
 {
+    (void)gimbal_stop_all("disarm");
+
     if (g_safety_state == SAFETY_ARMED)
     {
         g_safety_state = SAFETY_DISARMED;
@@ -485,9 +909,15 @@ static void cmd_clear(void)
 
 static void cmd_estop(void)
 {
+    bool gimbal_stopped = gimbal_stop_all("estop");
+
     if (g_safety_state == SAFETY_ARMED)
     {
         safety_trip(TRIP_USER);
+    }
+    else if (gimbal_stopped)
+    {
+        LOG_I("estop: %s, gimbal stopped", safety_state_str(g_safety_state));
     }
     else
     {
@@ -994,6 +1424,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     {
         LOG_I("cmd: go|stop|shot|burst N [ms]|unjam|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
         LOG_I("tlm: ms,state,fire,feeding,ready,ftgt,framp,vL,vR,oL,oR,cL,cR,tL,tR,fTgt,fRamp,fVel,fOut,fCur,fPos");
+        LOG_I("gim: p <deg>|y <deg>|gstat|gstop (deg rel zero, limit +-20, ramp 8deg/s)");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -1046,6 +1477,25 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     else if (strcmp(cmd, "unjam") == 0)
     {
         cmd_unjam(now_ms);
+    }
+    else if ((strcmp(cmd, "p") == 0) || (strcmp(cmd, "pitch") == 0))
+    {
+        cmd_pitch(arg, now_ms);
+    }
+    else if ((strcmp(cmd, "y") == 0) || (strcmp(cmd, "yaw") == 0))
+    {
+        cmd_yaw(arg);
+    }
+    else if ((strcmp(cmd, "gstat") == 0) || (strcmp(cmd, "gs") == 0))
+    {
+        cmd_gstat();
+    }
+    else if (strcmp(cmd, "gstop") == 0)
+    {
+        if (!gimbal_stop_all("gstop"))
+        {
+            LOG_I("gstop: gimbal already idle");
+        }
     }
     else
     {
@@ -1142,6 +1592,30 @@ void app_init(void)
     s_shoot_motors[1] = motor_config_motor(MOTOR_CFG_FRIC_R);
     s_shoot_motors[2] = motor_config_motor(MOTOR_CFG_FEED);
     shoot_init(&g_shoot, s_shoot_motors[0], s_shoot_motors[1], s_shoot_motors[2]);
+
+    /* S2 单轴云台测试：只绑定 PITCH 与小 YAW，不动大 YAW / 折叠 */
+    s_gimbal_pitch = motor_config_motor(MOTOR_CFG_PITCH);
+    s_gimbal_yaw   = motor_config_motor(MOTOR_CFG_SMALL_YAW);
+    (void)memset(&s_s2_pitch, 0, sizeof(s_s2_pitch));
+    (void)memset(&s_s2_yaw, 0, sizeof(s_s2_yaw));
+    s_gimbal_last_ms   = 0U;
+    s_gimbal_have_last = false;
+    {
+        pid_cfg_t yaw_cfg;
+
+        yaw_cfg.kp            = S2_YAW_VEL_KP;
+        yaw_cfg.ki            = S2_YAW_VEL_KI;
+        yaw_cfg.kd            = 0.0f;
+        yaw_cfg.out_min       = -S2_YAW_CUR_MAX_A;
+        yaw_cfg.out_max       =  S2_YAW_CUR_MAX_A;
+        yaw_cfg.integral_limit = S2_YAW_CUR_MAX_A * 0.5f;
+        yaw_cfg.deadband      = S2_YAW_VEL_DEADBAND_RAD_S;
+        yaw_cfg.dt            = ((float)S2_TICK_MS / 1000.0f);
+        if (!pid_init(&s_s2_yaw.vel_pid, &yaw_cfg))
+        {
+            LOG_E("gimbal: yaw velocity PID init failed");
+        }
+    }
     g_ctrl_ticks   = 0U;
     g_safety_state = SAFETY_DISARMED;
     g_trip_reasons = 0U;
@@ -1152,6 +1626,7 @@ void app_init(void)
     s_tlm_last_ms = 0U;
     s_tlm_started = false;
     LOG_I("safety: S3 DISARMED (zero output); type help on UART");
+    LOG_I("gimbal: S2 single-axis test ready (p/y <deg>, gstat, gstop)");
 
 #if (APP_CAN_DEBUG == 1)
     app_can_dbg_init();
@@ -1207,6 +1682,9 @@ void app_run(void)
         s_ctrl_last_ms = now_ms;
         control_step(gap > CTRL_MAX_GAP_MS);
     }
+
+    /* S2 单轴云台测试：2 ms 一拍，独立于 S3 安全状态机 */
+    gimbal_tick(now_ms);
 
     app_telemetry_tick(now_ms);
 

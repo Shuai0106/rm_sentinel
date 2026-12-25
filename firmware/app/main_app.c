@@ -507,6 +507,7 @@ static uint32_t         s_s2_yaw_over_temp_ms = 0U;
 static bool             s_dr_wait_active = false;
 static uint16_t         s_dr_wait_addr = 0U;
 static uint32_t         s_dr_wait_ms = 0U;
+static uint32_t         s_dr_save_until_ms = 0U;
 static uint32_t         s_gimbal_last_ms = 0U;
 static bool             s_gimbal_have_last = false;
 static bool             s_world_zero_valid = false;
@@ -2031,6 +2032,11 @@ static void cmd_dr_read(const char *arg, uint32_t now_ms)
         LOG_W("dr: busy (wait for previous result)");
         return;
     }
+    if ((int32_t)(now_ms - s_dr_save_until_ms) < 0)
+    {
+        LOG_W("dr: save in progress; wait");
+        return;
+    }
     addr = (uint16_t)(af + 0.5f);
     if (!motor_drrobot_request_property(s_gimbal_pitch, addr, now_ms))
     {
@@ -2064,6 +2070,11 @@ static void cmd_dr_write(char *arg, uint32_t now_ms)
         LOG_W("dr: busy (wait for previous result)");
         return;
     }
+    if ((int32_t)(now_ms - s_dr_save_until_ms) < 0)
+    {
+        LOG_W("dr: save in progress; wait");
+        return;
+    }
     addr = (uint16_t)(af + 0.5f);
     if (!motor_drrobot_write_property_f32(s_gimbal_pitch, addr, vf, now_ms))
     {
@@ -2074,7 +2085,7 @@ static void cmd_dr_write(char *arg, uint32_t now_ms)
           (unsigned)addr, (long)(vf * 1000.0f), (unsigned)addr);
 }
 
-static void cmd_dr_save(void)
+static void cmd_dr_save(uint32_t now_ms)
 {
     if (s_s2_pitch.active)
     {
@@ -2086,11 +2097,17 @@ static void cmd_dr_save(void)
         LOG_W("dr: busy (wait for previous result)");
         return;
     }
+    if ((int32_t)(now_ms - s_dr_save_until_ms) < 0)
+    {
+        LOG_W("dr: already saving; wait");
+        return;
+    }
     if (!motor_drrobot_save_config(s_gimbal_pitch))
     {
         LOG_W("drsave: send failed");
         return;
     }
+    s_dr_save_until_ms = now_ms + 2000U;
     LOG_I("drsave: sent; wait ~2s then power cycle the motor");
 }
 
@@ -2220,7 +2237,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     }
     else if (strcmp(cmd, "drsave") == 0)
     {
-        cmd_dr_save();
+        cmd_dr_save(now_ms);
     }
     else
     {
@@ -2448,7 +2465,10 @@ void app_run(void)
 #endif
 
     /* 大然参数轮询：内部会按 2 ms 间隔限速；没有登记电机时为空操作 */
-    motor_drrobot_poll(now_ms);
+    if ((int32_t)(now_ms - s_dr_save_until_ms) >= 0)
+    {
+        motor_drrobot_poll(now_ms);
+    }
     app_dr_debug_tick(now_ms);
 
     /* 1 kHz 控制拍：非阻塞，没到新的一毫秒就立刻返回 */

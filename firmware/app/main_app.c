@@ -433,7 +433,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TLM_PERIOD_MS            10U      /* 云台 VOFA 遥测 100 Hz（shoot 非 ARMED 时） */
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
-#define S2_PITCH_RAMP_DEG_S         60.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
+#define S2_PITCH_RAMP_DEG_S         80.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
 #define S2_YAW_RAMP_DEG_S           1000.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
@@ -511,6 +511,13 @@ static uint32_t         s_dr_save_until_ms = 0U;
 static uint32_t         s_gimbal_last_ms = 0U;
 static bool             s_gimbal_have_last = false;
 static bool             s_world_zero_valid = false;
+static bool             s_sine_active = false;
+static uint8_t          s_sine_axis = 0U;        /* 0=PITCH, 1=YAW */
+static float            s_sine_amp_deg = 0.0f;
+static float            s_sine_freq_hz = 0.0f;
+static float            s_sine_center_deg = 0.0f;
+static uint32_t         s_sine_start_ms = 0U;
+static uint32_t         s_sine_dur_ms = 0U;
 
 /* gzero 的世界零位存到内部 Flash 最后 128 KB 扇区（sector 11，地址 0x080E0000）；
  * 上电后用 GM6020 单圈绝对 raw 与大然绝对角恢复零位，不用每次重新标定。
@@ -794,6 +801,49 @@ static bool parse_two_floats(char *s, float *a, float *b)
         return false;
     }
     return parse_float_value(first, a) && parse_float_value(p, b);
+}
+
+/** 解析三个空格分隔的 float（会原地切 token）；给 sine 测试命令用 */
+static bool parse_three_floats(char *s, float *a, float *b, float *c)
+{
+    char *p = s;
+    char *tok;
+    int   i;
+    float *out[3];
+
+    if ((s == NULL) || (a == NULL) || (b == NULL) || (c == NULL))
+    {
+        return false;
+    }
+    out[0] = a;
+    out[1] = b;
+    out[2] = c;
+    for (i = 0; i < 3; i++)
+    {
+        while ((*p == ' ') || (*p == '\t'))
+        {
+            p++;
+        }
+        if (*p == '\0')
+        {
+            return false;
+        }
+        tok = p;
+        while ((*p != '\0') && (*p != ' ') && (*p != '\t'))
+        {
+            p++;
+        }
+        if (*p != '\0')
+        {
+            *p = '\0';
+            p++;
+        }
+        if (!parse_float_value(tok, out[i]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 static uint32_t s2_float_to_bits(float f)
@@ -1200,6 +1250,47 @@ static void gimbal_tick(uint32_t now_ms)
     s_gimbal_have_last = true;
     s_gimbal_last_ms = now_ms;
     g_gimbal_ticks++;
+
+    /* 正弦跟踪测试：500Hz控制拍自己生成目标，外部VOFA只负责录波 */
+    if (s_sine_active)
+    {
+        bool axis_active = (s_sine_axis == 0U) ? s_s2_pitch.active : s_s2_yaw.active;
+        uint32_t elapsed_ms = now_ms - s_sine_start_ms;
+
+        if (!axis_active)
+        {
+            s_sine_active = false;
+            LOG_W("sine: stopped (%c axis inactive)", (s_sine_axis == 0U) ? 'p' : 'y');
+        }
+        else if (elapsed_ms >= s_sine_dur_ms)
+        {
+            if (s_sine_axis == 0U)
+            {
+                s_s2_pitch.target_deg = s_sine_center_deg;
+            }
+            else
+            {
+                s_s2_yaw.target_deg = s_sine_center_deg;
+            }
+            s_sine_active = false;
+            LOG_I("sine: done (%c axis -> center %ldmdeg)",
+                  (s_sine_axis == 0U) ? 'p' : 'y', to_milli(s_sine_center_deg));
+        }
+        else
+        {
+            float phase = S2_TWO_PI * s_sine_freq_hz * ((float)elapsed_ms / 1000.0f);
+            float value = s_sine_center_deg + s_sine_amp_deg * sinf(phase);
+
+            if (s_sine_axis == 0U)
+            {
+                s_s2_pitch.target_deg = value;
+            }
+            else
+            {
+                s_s2_yaw.target_deg = value;
+            }
+        }
+    }
 
     /* ------------------------------ PITCH ------------------------------ */
     if (s_s2_pitch.active)
@@ -2111,6 +2202,93 @@ static void cmd_dr_save(uint32_t now_ms)
     LOG_I("drsave: sent; wait ~2s then power cycle the motor");
 }
 
+/** 正弦跟踪测试：sine p|y <amp_deg> <freq_hz> <cycles>，围绕当前 target 摆动 */
+static void cmd_sine(char *arg, uint32_t now_ms)
+{
+    char   axis;
+    char  *rest;
+    float  amp;
+    float  freq;
+    float  cycles;
+    bool   is_pitch;
+    float  duration_s;
+
+    if ((arg == NULL) || (*arg == '\0'))
+    {
+        LOG_W("sine: p|y <amp> <freq_hz> <cycles>  (or: sine stop)");
+        return;
+    }
+    if (strncmp(arg, "stop", 4) == 0)
+    {
+        if (s_sine_active)
+        {
+            s_sine_active = false;
+            if (s_sine_axis == 0U)
+            {
+                s_s2_pitch.target_deg = s_sine_center_deg;
+            }
+            else
+            {
+                s_s2_yaw.target_deg = s_sine_center_deg;
+            }
+            LOG_I("sine: stopped -> center %ldmdeg", to_milli(s_sine_center_deg));
+        }
+        else
+        {
+            LOG_I("sine: idle");
+        }
+        return;
+    }
+    if (s_sine_active)
+    {
+        LOG_W("sine: already running; send 'sine stop' first");
+        return;
+    }
+
+    axis = arg[0];
+    rest = arg + 1;
+    if ((axis != 'p') && (axis != 'y'))
+    {
+        LOG_W("sine: axis must be p or y");
+        return;
+    }
+    is_pitch = (axis == 'p');
+    if ((is_pitch && ((!s_s2_pitch.active) || s_s2_pitch.recovering)) ||
+        ((!is_pitch) && (!s_s2_yaw.active)))
+    {
+        LOG_W("sine: %c axis not RUN; p 0 / y 0 and wait", axis);
+        return;
+    }
+    if (!parse_three_floats(rest, &amp, &freq, &cycles))
+    {
+        LOG_W("sine: p|y <amp> <freq_hz> <cycles>");
+        return;
+    }
+    if ((!isfinite(amp)) || (!isfinite(freq)) || (!isfinite(cycles)) ||
+        (amp <= 0.0f) || (amp > 5.0f) || (freq < 0.2f) || (freq > 20.0f) ||
+        (cycles < 1.0f) || (cycles > 200.0f))
+    {
+        LOG_W("sine: amp 0..5deg, freq 0.2..20Hz, cycles 1..200");
+        return;
+    }
+    duration_s = cycles / freq;
+    if (duration_s > 120.0f)
+    {
+        LOG_W("sine: duration too long (>120s)");
+        return;
+    }
+    s_sine_axis = is_pitch ? 0U : 1U;
+    s_sine_amp_deg = amp;
+    s_sine_freq_hz = freq;
+    s_sine_center_deg = is_pitch ? s_s2_pitch.target_deg : s_s2_yaw.target_deg;
+    s_sine_start_ms = now_ms;
+    s_sine_dur_ms = (uint32_t)(duration_s * 1000.0f + 0.5f);
+    s_sine_active = true;
+    LOG_I("sine: %c amp=%ldmdeg freq=%ldmHz cycles=%ld center=%ldmdeg dur=%lums",
+          axis, to_milli(amp), (long)(freq * 1000.0f), (long)cycles,
+          to_milli(s_sine_center_deg), (unsigned long)s_sine_dur_ms);
+}
+
 static void app_cmd_exec(char *line, uint32_t now_ms)
 {
     char *p;
@@ -2138,6 +2316,17 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     }
     lower_str(cmd);
 
+    /* 任何手动运动/急停/标定命令都取消正在跑的正弦测试（否则下一拍会被覆盖） */
+    if (s_sine_active &&
+        ((strcmp(cmd, "p") == 0) || (strcmp(cmd, "pitch") == 0) ||
+         (strcmp(cmd, "y") == 0) || (strcmp(cmd, "yaw") == 0) ||
+         (strcmp(cmd, "aim") == 0) || (strcmp(cmd, "gstop") == 0) ||
+         (strcmp(cmd, "gzero") == 0) || (strcmp(cmd, "gz") == 0)))
+    {
+        s_sine_active = false;
+        LOG_I("sine: cancelled by '%s'", cmd);
+    }
+
     if ((strcmp(cmd, "help") == 0) || (strcmp(cmd, "?") == 0))
     {
         LOG_I("cmd: go|stop|shot|burst N [ms]|unjam|arm|disarm|clear|estop|feedc A|f/t <rad/s>|fire on|off|stat");
@@ -2147,6 +2336,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("gim: gzero saves zero to flash; boot restores (aim 0 0 -> saved pose)");
         LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint,gt,yvest");
         LOG_I("dr: drr <addr> | drw <addr> <float> | drsave (gstop first; addr 32102..32108)");
+        LOG_I("sine: sine p|y <ampdeg> <freqHz> <cycles> | sine stop (around current target)");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -2238,6 +2428,10 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     else if (strcmp(cmd, "drsave") == 0)
     {
         cmd_dr_save(now_ms);
+    }
+    else if (strcmp(cmd, "sine") == 0)
+    {
+        cmd_sine(arg, now_ms);
     }
     else
     {

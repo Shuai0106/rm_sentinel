@@ -434,7 +434,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
 #define S2_PITCH_RAMP_DEG_S         20.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
-#define S2_YAW_RAMP_DEG_S           45.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
+#define S2_YAW_RAMP_DEG_S           1000.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          90.0f
@@ -451,11 +451,11 @@ static bool ctrl_recent(uint32_t now_ms)
  * YAW再进一档（新估速下首次到Kp6）：Kp_pos 4.5->6.0、Kp_vel 0.9->1.2、YAW斜坡30->45°/s；
  * vmax保持0.9rad/s（52°/s）；限流1.0A、Ki0.8/积分限幅0.4A、重力FF0.20A、斜坡FF0.05A不变。
  * 这相当于此前旧反馈bff033e的Kp6/1.2/45°，但现在是位置窗口估速+1A限流。 */
-#define S2_YAW_POS_KP               6.0f
-#define S2_YAW_VEL_MAX_RAD_S        0.9f
-#define S2_YAW_VEL_KP               1.2f
+#define S2_YAW_POS_KP               10.0f
+#define S2_YAW_VEL_MAX_RAD_S        15.0f
+#define S2_YAW_VEL_KP               1.6f
 #define S2_YAW_VEL_KI               0.8f
-#define S2_YAW_CUR_MAX_A            1.0f
+#define S2_YAW_CUR_MAX_A            1.2f
 #define S2_YAW_INTEGRAL_MAX_A       0.4f
 #define S2_YAW_GRAV_A               0.20f   /* 重力前馈：I = -GRAV_A*sin(yaw_rel)；后倾12°带来的随角度变化的重力力矩 */
 #define S2_YAW_FF_A                 0.05f   /* 斜坡摩擦前馈（在重力前馈之上的小量） */

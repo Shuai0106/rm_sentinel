@@ -2038,14 +2038,10 @@ static void cmd_dr_read(const char *arg, uint32_t now_ms)
         return;
     }
     addr = (uint16_t)(af + 0.5f);
-    if (!motor_drrobot_request_property(s_gimbal_pitch, addr, now_ms))
-    {
-        LOG_W("drr: request failed (bus/pending)");
-        return;
-    }
     s_dr_wait_active = true;
     s_dr_wait_addr = addr;
     s_dr_wait_ms = now_ms;
+    LOG_I("drr: queued addr=%u", (unsigned)addr);
 }
 
 static void cmd_dr_write(char *arg, uint32_t now_ms)
@@ -2081,7 +2077,11 @@ static void cmd_dr_write(char *arg, uint32_t now_ms)
         LOG_W("drw: send failed (bus/pending)");
         return;
     }
-    LOG_I("drw: sent addr=%u val=%ldm (verify with drr %u; then drsave)",
+    /* 写完自动排队读回一次，几毫秒后应打印 dr: addr = value */
+    s_dr_wait_active = true;
+    s_dr_wait_addr = addr;
+    s_dr_wait_ms = now_ms;
+    LOG_I("drw: sent addr=%u val=%ldm; reading back...",
           (unsigned)addr, (long)(vf * 1000.0f), (unsigned)addr);
 }
 
@@ -2430,6 +2430,12 @@ static void app_dr_debug_tick(uint32_t now_ms)
         }
         LOG_W("dr: read %u timeout", (unsigned)s_dr_wait_addr);
         s_dr_wait_active = false;
+        return;
+    }
+    /* 读请求若撞上正常轮询的 pending，不报错，下一拍自动再发；同一时刻最多一个请求。 */
+    if (s_gimbal_pitch != NULL)
+    {
+        (void)motor_drrobot_request_property(s_gimbal_pitch, s_dr_wait_addr, now_ms);
     }
 }
 

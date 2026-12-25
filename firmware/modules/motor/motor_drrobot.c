@@ -617,19 +617,14 @@ bool motor_drrobot_write_property_f32(motor_t *m, uint16_t addr, float value, ui
 {
     dr_entry_t *e = dr_find_entry(m);
 
+    (void)now_ms;
     if ((m == NULL) || (e == NULL) || (s_tx == NULL) || e->pending || (!isfinite(value)))
     {
         return false;
     }
-    if (!dr_send_write_f32(m, addr, value))
-    {
-        return false;
-    }
-    /* 写命令不一定有应答；占住 pending 一小段（50ms 超时会自动释放）避免轮询撞上 */
-    e->pending = true;
-    e->pending_addr = 0xFFFFU;
-    e->last_req_ms = now_ms;
-    return true;
+    /* 官方 writeProperty 不等应答。不能占住 pending，否则会停掉500Hz反馈轮询，
+     * 50ms 后电机被判 offline（实测 drw 后立刻 p 30 会 pitch: stop (offline)）。 */
+    return dr_send_write_f32(m, addr, value);
 }
 
 /** @brief 大然系统命令：保存当前配置到电机（order_num=0x01） */

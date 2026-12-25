@@ -120,6 +120,13 @@ bool motor_drrobot_set_closed_loop(motor_t *m);
  */
 bool motor_drrobot_recover(motor_t *m);
 
+/* 调试用属性读写（没有 USB-CAN 时，通过主控 UART 桥接）。仅 PITCH 未运行时使用。 */
+bool motor_drrobot_request_property(motor_t *m, uint16_t addr, uint32_t now_ms);
+bool motor_drrobot_take_property(motor_t *m, uint16_t *addr, float *value);
+void motor_drrobot_cancel_property(motor_t *m);
+bool motor_drrobot_write_property_f32(motor_t *m, uint16_t addr, float value, uint32_t now_ms);
+bool motor_drrobot_save_config(motor_t *m);
+
 #ifdef __cplusplus
 }
 #endif

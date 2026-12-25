@@ -504,6 +504,9 @@ static s2_pitch_ctrl_t  s_s2_pitch;
 static s2_yaw_ctrl_t    s_s2_yaw;
 static uint32_t         s_s2_pitch_over_temp_ms = 0U;
 static uint32_t         s_s2_yaw_over_temp_ms = 0U;
+static bool             s_dr_wait_active = false;
+static uint16_t         s_dr_wait_addr = 0U;
+static uint32_t         s_dr_wait_ms = 0U;
 static uint32_t         s_gimbal_last_ms = 0U;
 static bool             s_gimbal_have_last = false;
 static bool             s_world_zero_valid = false;
@@ -2001,6 +2004,96 @@ static void cmd_go(uint32_t now_ms)
           to_milli(g_shoot.feed_target_rad_s));
 }
 
+/* --------------------- 大然属性读写的串口桥（无 USB-CAN 时） ---------------------
+ * 只在 PITCH 未运行时允许。地址是十进制属性键码，例如：
+ *   32102 angle_gain, 32103 speed_gain, 32104 speed_integrator_gain,
+ *   32107 inertia, 32108 input_filter_bandwidth。
+ * drr 的应答在 app_run 尾部由 app_dr_debug_tick 打印；值按 m(×0.001) 打印。
+ */
+static void cmd_dr_read(const char *arg, uint32_t now_ms)
+{
+    float    af;
+    uint16_t addr;
+
+    if ((arg == NULL) || (!parse_float_value(arg, &af)) || (!isfinite(af)) ||
+        (af < 0.0f) || (af > 65535.0f))
+    {
+        LOG_W("drr: <addr>");
+        return;
+    }
+    if (s_s2_pitch.active)
+    {
+        LOG_W("dr: pitch active; send gstop first");
+        return;
+    }
+    if (s_dr_wait_active)
+    {
+        LOG_W("dr: busy (wait for previous result)");
+        return;
+    }
+    addr = (uint16_t)(af + 0.5f);
+    if (!motor_drrobot_request_property(s_gimbal_pitch, addr, now_ms))
+    {
+        LOG_W("drr: request failed (bus/pending)");
+        return;
+    }
+    s_dr_wait_active = true;
+    s_dr_wait_addr = addr;
+    s_dr_wait_ms = now_ms;
+}
+
+static void cmd_dr_write(char *arg, uint32_t now_ms)
+{
+    float    af;
+    float    vf;
+    uint16_t addr;
+
+    if ((arg == NULL) || (!parse_two_floats(arg, &af, &vf)) ||
+        (!isfinite(af)) || (!isfinite(vf)) || (af < 0.0f) || (af > 65535.0f))
+    {
+        LOG_W("drw: <addr> <float>");
+        return;
+    }
+    if (s_s2_pitch.active)
+    {
+        LOG_W("dr: pitch active; send gstop first");
+        return;
+    }
+    if (s_dr_wait_active)
+    {
+        LOG_W("dr: busy (wait for previous result)");
+        return;
+    }
+    addr = (uint16_t)(af + 0.5f);
+    if (!motor_drrobot_write_property_f32(s_gimbal_pitch, addr, vf, now_ms))
+    {
+        LOG_W("drw: send failed (bus/pending)");
+        return;
+    }
+    LOG_I("drw: sent addr=%u val=%ldm (verify with drr %u; then drsave)",
+          (unsigned)addr, (long)(vf * 1000.0f), (unsigned)addr);
+}
+
+static void cmd_dr_save(void)
+{
+    if (s_s2_pitch.active)
+    {
+        LOG_W("dr: pitch active; send gstop first");
+        return;
+    }
+    if (s_dr_wait_active)
+    {
+        LOG_W("dr: busy (wait for previous result)");
+        return;
+    }
+    if (!motor_drrobot_save_config(s_gimbal_pitch))
+    {
+        LOG_W("drsave: send failed");
+        return;
+    }
+    LOG_I("drsave: sent; wait ~2s then power cycle the motor");
+}
+
 static void app_cmd_exec(char *line, uint32_t now_ms)
 {
     char *p;
@@ -2036,6 +2129,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("gim: yaw limit +-3600, pitch limit +-90, ramp 8deg/s, base tilt 12deg");
         LOG_I("gim: gzero saves zero to flash; boot restores (aim 0 0 -> saved pose)");
         LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint,gt,yvest");
+        LOG_I("dr: drr <addr> | drw <addr> <float> | drsave (gstop first; addr 32102..32108)");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -2115,6 +2209,18 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         {
             LOG_I("gstop: gimbal already idle");
         }
+    }
+    else if (strcmp(cmd, "drr") == 0)
+    {
+        cmd_dr_read(arg, now_ms);
+    }
+    else if (strcmp(cmd, "drw") == 0)
+    {
+        cmd_dr_write(arg, now_ms);
+    }
+    else if (strcmp(cmd, "drsave") == 0)
+    {
+        cmd_dr_save();
     }
     else
     {
@@ -2275,6 +2381,41 @@ void app_init(void)
 #endif
 }
 
+static void app_dr_debug_tick(uint32_t now_ms)
+{
+    uint16_t addr = 0U;
+    float    value = 0.0f;
+
+    if (!s_dr_wait_active)
+    {
+        return;
+    }
+    if ((s_gimbal_pitch != NULL) &&
+        motor_drrobot_take_property(s_gimbal_pitch, &addr, &value))
+    {
+        if (isfinite(value))
+        {
+            LOG_I("dr: %u = %ldm (x0.001)", (unsigned)addr,
+                  (long)(value * 1000.0f));
+        }
+        else
+        {
+            LOG_W("dr: %u = nan/inf", (unsigned)addr);
+        }
+        s_dr_wait_active = false;
+        return;
+    }
+    if ((uint32_t)(now_ms - s_dr_wait_ms) > 500U)
+    {
+        if (s_gimbal_pitch != NULL)
+        {
+            motor_drrobot_cancel_property(s_gimbal_pitch);
+        }
+        LOG_W("dr: read %u timeout", (unsigned)s_dr_wait_addr);
+        s_dr_wait_active = false;
+    }
+}
+
 void app_run(void)
 {
     uint32_t       now_ms = HAL_GetTick();
@@ -2308,6 +2449,7 @@ void app_run(void)
 
     /* 大然参数轮询：内部会按 2 ms 间隔限速；没有登记电机时为空操作 */
     motor_drrobot_poll(now_ms);
+    app_dr_debug_tick(now_ms);
 
     /* 1 kHz 控制拍：非阻塞，没到新的一毫秒就立刻返回 */
     if (!s_ctrl_have_last)

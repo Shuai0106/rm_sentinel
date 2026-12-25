@@ -17,6 +17,7 @@
 
 #define DR_ORDER_CLEAR_ERROR        0x04U
 #define DR_ORDER_ESTOP              0x06U
+#define DR_ORDER_SAVE_CONFIG        0x01U
 #define DR_ADDR_AXIS_STATE          30003U
 #define DR_AXIS_STATE_CLOSED_LOOP   8U
 #define DR_TYPE_FLOAT               0U
@@ -40,6 +41,10 @@ typedef struct
     uint32_t last_req_ms;
     float    temp_motor;
     float    temp_board;
+    bool     debug_read_wait;
+    bool     debug_read_done;
+    uint16_t debug_read_addr;
+    float    debug_read_value;
 } dr_entry_t;
 
 static dr_entry_t  s_entries[MOTOR_DRROBOT_MAX];
@@ -226,6 +231,25 @@ static bool dr_send_read(motor_t *m, uint16_t addr)
                 data, 8U);
 }
 
+static bool dr_send_write_f32(motor_t *m, uint16_t addr, float value)
+{
+    uint8_t data[8];
+
+    if ((m == NULL) || (s_tx == NULL) || (!isfinite(value)))
+    {
+        return false;
+    }
+    (void)memset(data, 0, sizeof(data));
+    data[0] = (uint8_t)(addr & 0xFFU);
+    data[1] = (uint8_t)((addr >> 8) & 0xFFU);
+    data[2] = (uint8_t)(DR_TYPE_FLOAT & 0xFFU);
+    data[3] = 0U;
+    dr_pack_f32(&data[4], value);
+    return s_tx(m->can_bus,
+                (uint16_t)(m->ctrl_id | DR_CMD_WRITE_PROPERTY),
+                data, 8U);
+}
+
 /* ==========================================================================
  *  驱动操作
  * ========================================================================== */
@@ -285,6 +309,13 @@ static void dr_on_feedback(motor_t *m, const uint8_t *data, uint8_t len, uint32_
     }
 
     value = dr_parse_f32(&data[4]);
+
+    if (e->debug_read_wait && (e->pending_addr == e->debug_read_addr))
+    {
+        e->debug_read_value = value;
+        e->debug_read_done = true;
+        e->debug_read_wait = false;
+    }
 
     switch (e->pending_addr)
     {
@@ -352,6 +383,10 @@ void motor_drrobot_reset(void)
         s_entries[i].last_req_ms  = 0U;
         s_entries[i].temp_motor   = 0.0f;
         s_entries[i].temp_board   = 0.0f;
+        s_entries[i].debug_read_wait = false;
+        s_entries[i].debug_read_done = false;
+        s_entries[i].debug_read_addr = 0U;
+        s_entries[i].debug_read_value = 0.0f;
     }
     s_count = 0U;
 }
@@ -422,6 +457,10 @@ bool motor_drrobot_attach(motor_t *m)
     s_entries[s_count].last_req_ms  = 0U;
     s_entries[s_count].temp_motor   = 0.0f;
     s_entries[s_count].temp_board   = 0.0f;
+    s_entries[s_count].debug_read_wait = false;
+    s_entries[s_count].debug_read_done = false;
+    s_entries[s_count].debug_read_addr = 0U;
+    s_entries[s_count].debug_read_value = 0.0f;
 
     s_count++;
 
@@ -518,6 +557,85 @@ void motor_drrobot_poll(uint32_t now_ms)
 
         e->last_req_ms = now_ms;
     }
+}
+
+/**
+ * @brief 调试：请求读一个大然属性（走现有 pending 机制，响应由 motor_drrobot_take_property 取）
+ * @note 读的是 float 类型（32102..32108 等都是 float）。若总线正忙返回 false，稍后重发即可。
+ */
+bool motor_drrobot_request_property(motor_t *m, uint16_t addr, uint32_t now_ms)
+{
+    dr_entry_t *e = dr_find_entry(m);
+
+    if ((m == NULL) || (e == NULL) || (s_tx == NULL) || e->pending)
+    {
+        return false;
+    }
+    if (!dr_send_read(m, addr))
+    {
+        return false;
+    }
+    e->pending = true;
+    e->pending_addr = addr;
+    e->last_req_ms = now_ms;
+    e->debug_read_addr = addr;
+    e->debug_read_value = 0.0f;
+    e->debug_read_done = false;
+    e->debug_read_wait = true;
+    return true;
+}
+
+bool motor_drrobot_take_property(motor_t *m, uint16_t *addr, float *value)
+{
+    dr_entry_t *e = dr_find_entry(m);
+
+    if ((e == NULL) || (!e->debug_read_done))
+    {
+        return false;
+    }
+    if (addr != NULL) *addr = e->debug_read_addr;
+    if (value != NULL) *value = e->debug_read_value;
+    e->debug_read_done = false;
+    return true;
+}
+
+void motor_drrobot_cancel_property(motor_t *m)
+{
+    dr_entry_t *e = dr_find_entry(m);
+
+    if (e != NULL)
+    {
+        e->debug_read_wait = false;
+    }
+}
+
+/**
+ * @brief 调试：写一个大然 float 属性（CMD 0x1F，type=float）
+ * @return false=没发出去或上一次轮询还挂着；写入是否成功请随后用 request_property 读回确认
+ */
+bool motor_drrobot_write_property_f32(motor_t *m, uint16_t addr, float value, uint32_t now_ms)
+{
+    dr_entry_t *e = dr_find_entry(m);
+
+    if ((m == NULL) || (e == NULL) || (s_tx == NULL) || e->pending || (!isfinite(value)))
+    {
+        return false;
+    }
+    if (!dr_send_write_f32(m, addr, value))
+    {
+        return false;
+    }
+    /* 写命令不一定有应答；占住 pending 一小段（50ms 超时会自动释放）避免轮询撞上 */
+    e->pending = true;
+    e->pending_addr = 0xFFFFU;
+    e->last_req_ms = now_ms;
+    return true;
+}
+
+/** @brief 大然系统命令：保存当前配置到电机（order_num=0x01） */
+bool motor_drrobot_save_config(motor_t *m)
+{
+    return dr_send_system_order(m, DR_ORDER_SAVE_CONFIG);
 }
 
 bool motor_drrobot_estop(motor_t *m)

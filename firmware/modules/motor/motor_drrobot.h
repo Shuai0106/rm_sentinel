@@ -120,14 +120,6 @@ bool motor_drrobot_set_closed_loop(motor_t *m);
  */
 bool motor_drrobot_recover(motor_t *m);
 
-/**
- * @brief 梯形轨迹位置命令 mode1 (CMD 0x1A): 绝对目标角(°) + 最大速度(rpm) + 加速度(rpm/s)
- * @note  angle_rad 按 m->dir 转成驱动坐标；速度/加速度单位 rpm、rpm/s（内部×100存int16）。
- *        单次发送后电机自行生成梯形轨迹；周期下发 mode0 会覆盖它，调用方需暂停 flush。
- */
-bool motor_drrobot_move_trapezoid(motor_t *m, float angle_rad,
-                                  float speed_rpm, float accel_rpm_s);
-
 #ifdef __cplusplus
 }
 #endif

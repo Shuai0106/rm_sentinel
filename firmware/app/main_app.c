@@ -434,7 +434,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_TEMP_LIMIT_C             70.0f
 #define S2_TEMP_TRIP_MS             500U     /* 温度≥70°C需持续500ms才停；单帧119°C毛刺不再立即锁死 */
 #define S2_PITCH_RAMP_DEG_S         80.0f    /* bbf50b9 稳定后提速：PITCH 内部位置环跟踪很好，先 8->20deg/s */
-#define S2_YAW_RAMP_DEG_S           1000.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
+#define S2_YAW_RAMP_DEG_S           400.0f    /* YAW eea4fc7 8deg/s 已稳；先 1.5 倍到 12deg/s 观察 */
 #define S2_PITCH_RAMP_DEG_PER_TICK  (S2_PITCH_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_YAW_RAMP_DEG_PER_TICK    (S2_YAW_RAMP_DEG_S * ((float)S2_TICK_MS / 1000.0f))
 #define S2_PITCH_LIMIT_DEG          90.0f
@@ -460,7 +460,7 @@ static bool ctrl_recent(uint32_t now_ms)
 #define S2_YAW_GRAV_A               0.20f   /* 重力前馈：I = -GRAV_A*sin(yaw_rel)；后倾12°带来的随角度变化的重力力矩 */
 #define S2_YAW_FF_A                 0.05f   /* 斜坡摩擦前馈（在重力前馈之上的小量） */
 #define S2_YAW_POS_DEADBAND_RAD     0.0015f
-#define S2_YAW_VEL_DEADBAND_RAD_S   0.01f
+#define S2_YAW_VEL_DEADBAND_RAD_S   0.02f
 #define S2_YAW_VEL_HIST_N           25U     /* 位置窗口估速：25个2ms采样，跨度48ms；分辨率≈0.9deg/s */
 
 #define S2_RAD_TO_DEG               57.2957795131f

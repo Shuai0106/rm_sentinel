@@ -26,6 +26,7 @@
 #include "ramp.h"
 #include "shoot.h"
 #include "uart_drv.h"
+#include "vision_proto.h"
 
 /* S0 临时调试：上板验证 CAN1/CAN2 收帧链路用。
  * 置 1 时打印每路出现的新 ID、每 2 s 的取帧计数/丢帧计数，以及 ESR 变化。
@@ -519,6 +520,23 @@ static float            s_sine_center_deg = 0.0f;
 static uint32_t         s_sine_start_ms = 0U;
 static uint32_t         s_sine_dur_ms = 0U;
 
+/* 27AutoAim_ws 二进制视觉链路：与文本命令复用 USART1 的同一字节流。
+ * 收到第一条合法 17B 下发帧后链路激活：停发 VOFA 文本遥测，改为 100Hz 发
+ * 13B 反馈；文本命令仍可用（vision off 可退出并恢复 VOFA 遥测）。 */
+#define S2_VISION_FB_PERIOD_MS      10U
+static bool     s_vision_link_active = false;
+static uint32_t s_vision_cmd_ok = 0U;
+static uint32_t s_vision_cmd_bad = 0U;
+static uint32_t s_vision_targets = 0U;
+static uint32_t s_vision_holds = 0U;
+static uint32_t s_vision_warn_ms = 0U;
+static bool     s_vision_warned = false;
+static bool     s_vision_fb_started = false;
+static uint32_t s_vision_fb_last_ms = 0U;
+static uint8_t  s_vision_rx_buf[VISION_CMD_FRAME_LEN];
+static uint8_t  s_vision_rx_have = 0U;
+static uint8_t  s_vision_rx_expect = 0U;
+
 /* gzero 的世界零位存到内部 Flash 最后 128 KB 扇区（sector 11，地址 0x080E0000）；
  * 上电后用 GM6020 单圈绝对 raw 与大然绝对角恢复零位，不用每次重新标定。
  * 该扇区不参与链接，代码当前约 55 KB，远小于 0xE0000。 */
@@ -657,7 +675,7 @@ static bool gimbal_stop_all(const char *why)
     return any;
 }
 
-static bool s2_pitch_set_target(float deg, uint32_t now_ms)
+static bool s2_pitch_set_target(float deg, uint32_t now_ms, bool quiet)
 {
     float       actual_deg;
     const char *problem = s2_axis_problem(s_gimbal_pitch);
@@ -693,7 +711,7 @@ static bool s2_pitch_set_target(float deg, uint32_t now_ms)
         LOG_I("p: tgt=%ldmdeg from=%ldmdeg recover=%ums",
               to_milli(deg), to_milli(actual_deg), (unsigned)S2_PITCH_RECOVER_MS);
     }
-    else
+    else if (!quiet)
     {
         LOG_I("p: tgt=%ldmdeg ramp=%ldmdeg",
               to_milli(deg), to_milli(s_s2_pitch.ramp_deg));
@@ -701,7 +719,7 @@ static bool s2_pitch_set_target(float deg, uint32_t now_ms)
     return true;
 }
 
-static bool s2_yaw_set_target(float deg)
+static bool s2_yaw_set_target(float deg, bool quiet)
 {
     float       actual_deg;
     const char *problem = s2_axis_problem(s_gimbal_yaw);
@@ -732,7 +750,7 @@ static bool s2_yaw_set_target(float deg)
         LOG_I("y: tgt=%ldmdeg from=%ldmdeg",
               to_milli(deg), to_milli(actual_deg));
     }
-    else
+    else if (!quiet)
     {
         LOG_I("y: tgt=%ldmdeg ramp=%ldmdeg",
               to_milli(deg), to_milli(s_s2_yaw.ramp_deg));
@@ -751,7 +769,7 @@ static void cmd_pitch(const char *arg, uint32_t now_ms)
               (long)S2_PITCH_LIMIT_DEG, (long)S2_PITCH_LIMIT_DEG);
         return;
     }
-    (void)s2_pitch_set_target(deg, now_ms);
+    (void)s2_pitch_set_target(deg, now_ms, false);
 }
 
 static void cmd_yaw(const char *arg)
@@ -765,7 +783,7 @@ static void cmd_yaw(const char *arg)
               (long)S2_YAW_LIMIT_DEG, (long)S2_YAW_LIMIT_DEG);
         return;
     }
-    (void)s2_yaw_set_target(deg);
+    (void)s2_yaw_set_target(deg, false);
 }
 
 /** 解析两个以空格分隔的 float；会原地把第一个 token 末尾改成 '\0' */
@@ -1023,8 +1041,8 @@ static void s2_restore_zero_task(void)
           to_milli(s_s2_pitch.zero_rad), to_milli(s_s2_yaw.zero_rad));
 
     /* 上电恢复后直接进入零位保持，避免电源接通后 PITCH 因无力矩而垂落 */
-    (void)s2_yaw_set_target(0.0f);
-    (void)s2_pitch_set_target(0.0f, HAL_GetTick());
+    (void)s2_yaw_set_target(0.0f, false);
+    (void)s2_pitch_set_target(0.0f, HAL_GetTick(), false);
 }
 
 /**
@@ -1091,23 +1109,24 @@ static void cmd_gzero(void)
     }
 
     /* 写 Flash 期间已停两轴；保存完立即回到零位保持（否则 PITCH 会因无力矩垂落） */
-    (void)s2_yaw_set_target(0.0f);
-    (void)s2_pitch_set_target(0.0f, HAL_GetTick());
+    (void)s2_yaw_set_target(0.0f, false);
+    (void)s2_pitch_set_target(0.0f, HAL_GetTick(), false);
 }
 
 /**
  * @brief 世界/机器人坐标目标 -> 关节角（固定基座后倾 12° 补偿）
- * @param arg "yaw_deg pitch_deg"；yaw 正=左，pitch 正=上（相对 gzero 的水平前向）
+ * @param yaw_deg yaw 世界角（度），正=左
+ * @param pitch_deg pitch 世界角（度），正=上（相对 gzero 的水平前向）
+ * @param quiet true 时不打逐帧 INFO/拒绝原因（视觉流用；首次启动仍打日志）
  *
  * 坐标：x 前, y 左, z 上；v=(cosε cosψ, cosε sinψ, sinε)；v'=R_y(β) v
  *       yaw 关节 θ=atan2(v'_y, v'_x)；pitch 关节 = asin(v'_z) + β
  *       （gzero 把水平前向定义为两轴 0；β=12°）
  * 取离当前 yaw 最近的解，所以跨 ±180° 连续跟踪不会绕远路。
+ * @return 两轴目标均已下达为 true；未标定/未就绪/超限为 false
  */
-static void cmd_aim(char *arg, uint32_t now_ms)
+static bool s2_aim_world(float yaw_deg, float pitch_deg, uint32_t now_ms, bool quiet)
 {
-    float yaw_deg;
-    float pitch_deg;
     float yr;
     float pr;
     float vx;
@@ -1125,33 +1144,40 @@ static void cmd_aim(char *arg, uint32_t now_ms)
     float cur_yaw_rad;
     const char *problem;
 
-    if ((arg == NULL) || (!parse_two_floats(arg, &yaw_deg, &pitch_deg)))
-    {
-        LOG_W("aim: need <yaw_deg> <pitch_deg>");
-        return;
-    }
     if ((!isfinite(yaw_deg)) || (!isfinite(pitch_deg)) ||
         (fabsf(pitch_deg) > 89.0f))
     {
-        LOG_W("aim: pitch must be -89..89 deg");
-        return;
+        if (!quiet)
+        {
+            LOG_W("aim: pitch must be -89..89 deg");
+        }
+        return false;
     }
     if (!s_world_zero_valid)
     {
-        LOG_W("aim: send gzero first (forward+level pose)");
-        return;
+        if (!quiet)
+        {
+            LOG_W("aim: send gzero first (forward+level pose)");
+        }
+        return false;
     }
     problem = s2_axis_problem(s_gimbal_pitch);
     if (problem != NULL)
     {
-        LOG_W("aim: pitch not ready (%s)", problem);
-        return;
+        if (!quiet)
+        {
+            LOG_W("aim: pitch not ready (%s)", problem);
+        }
+        return false;
     }
     problem = s2_axis_problem(s_gimbal_yaw);
     if (problem != NULL)
     {
-        LOG_W("aim: yaw not ready (%s)", problem);
-        return;
+        if (!quiet)
+        {
+            LOG_W("aim: yaw not ready (%s)", problem);
+        }
+        return false;
     }
 
     yr = yaw_deg * S2_DEG_TO_RAD;
@@ -1183,22 +1209,160 @@ static void cmd_aim(char *arg, uint32_t now_ms)
     if ((fabsf(yaw_joint_deg) > S2_YAW_LIMIT_DEG) ||
         (fabsf(pitch_joint_deg) > S2_PITCH_LIMIT_DEG))
     {
-        LOG_W("aim: out of joint limits y=%ld p=%ld mdeg",
-              to_milli(yaw_joint_deg), to_milli(pitch_joint_deg));
-        return;
+        if (!quiet)
+        {
+            LOG_W("aim: out of joint limits y=%ld p=%ld mdeg",
+                  to_milli(yaw_joint_deg), to_milli(pitch_joint_deg));
+        }
+        return false;
     }
 
-    LOG_I("aim: w%ld/%ld -> jy=%ld jp=%ld mdeg",
-          to_milli(yaw_deg), to_milli(pitch_deg),
-          to_milli(yaw_joint_deg), to_milli(pitch_joint_deg));
-
-    if (s2_yaw_set_target(yaw_joint_deg))
+    if (!quiet)
     {
-        if (!s2_pitch_set_target(pitch_joint_deg, now_ms))
-        {
-            /* 不要只启动YAW：PITCH没出力会让上部机构压在小YAW上，YAW会拖不动/抖 */
-            (void)s2_yaw_stop("aim: pitch not ready");
-        }
+        LOG_I("aim: w%ld/%ld -> jy=%ld jp=%ld mdeg",
+              to_milli(yaw_deg), to_milli(pitch_deg),
+              to_milli(yaw_joint_deg), to_milli(pitch_joint_deg));
+    }
+
+    if (!s2_yaw_set_target(yaw_joint_deg, quiet))
+    {
+        return false;
+    }
+    if (!s2_pitch_set_target(pitch_joint_deg, now_ms, quiet))
+    {
+        /* 不要只启动YAW：PITCH没出力会让上部机构压在小YAW上，YAW会拖不动/抖 */
+        (void)s2_yaw_stop("aim: pitch not ready");
+        return false;
+    }
+    return true;
+}
+
+static void cmd_aim(char *arg, uint32_t now_ms)
+{
+    float yaw_deg;
+    float pitch_deg;
+
+    if ((arg == NULL) || (!parse_two_floats(arg, &yaw_deg, &pitch_deg)))
+    {
+        LOG_W("aim: need <yaw_deg> <pitch_deg>");
+        return;
+    }
+    (void)s2_aim_world(yaw_deg, pitch_deg, now_ms, false);
+}
+
+/**
+ * @brief 由两轴实际关节角反算世界角（aim 的逆变换，含 12° 基座倾斜）
+ * @note  与 aim 同一约定：yaw 左为正，pitch 上为正，gzero 的水平前向为零；
+ *        yaw 归一到 [-pi, pi]。世界零位未标定时返回 (0, 0)。
+ */
+static void s2_world_from_joints(float *yaw_rad, float *pitch_rad)
+{
+    float theta;
+    float phi;
+    float d;
+    float cd;
+    float sd;
+    float ct;
+    float st;
+    float sb = sinf(S2_BASE_TILT_RAD);
+    float cb = cosf(S2_BASE_TILT_RAD);
+    float vx;
+    float vy;
+    float vz;
+
+    *yaw_rad = 0.0f;
+    *pitch_rad = 0.0f;
+    if ((!s_world_zero_valid) || (s_gimbal_pitch == NULL) || (s_gimbal_yaw == NULL))
+    {
+        return;
+    }
+    theta = s_gimbal_yaw->state.pos_rad - s_s2_yaw.zero_rad;
+    phi = s_gimbal_pitch->state.pos_rad - s_s2_pitch.zero_rad;
+    if ((!isfinite(theta)) || (!isfinite(phi)))
+    {
+        return;
+    }
+    d = phi - S2_BASE_TILT_RAD;
+    cd = cosf(d);
+    sd = sinf(d);
+    ct = cosf(theta);
+    st = sinf(theta);
+    vx = cb * cd * ct - sb * sd;
+    vy = cd * st;
+    vz = sb * cd * ct + cb * sd;
+    *yaw_rad = atan2f(vy, vx);
+    *pitch_rad = asinf(s2_clamp(vz, -1.0f, 1.0f));
+}
+
+/** 27AutoAim_ws 13B 反馈：链路激活后 100Hz，无论云台是否 active 都发 */
+static void vision_feedback_tick(uint32_t now_ms)
+{
+    uint8_t frame[VISION_FB_FRAME_LEN];
+    uint16_t n;
+    float yaw_rad = 0.0f;
+    float pitch_rad = 0.0f;
+
+    if (!s_vision_link_active)
+    {
+        return;
+    }
+    if (s_vision_fb_started &&
+        ((uint32_t)(now_ms - s_vision_fb_last_ms) < S2_VISION_FB_PERIOD_MS))
+    {
+        return;
+    }
+    s_vision_fb_started = true;
+    s_vision_fb_last_ms = now_ms;
+    s2_world_from_joints(&yaw_rad, &pitch_rad);
+    n = vision_fb_encode(yaw_rad, pitch_rad, frame, (uint16_t)sizeof(frame));
+    if (n == VISION_FB_FRAME_LEN)
+    {
+        (void)uart_debug_write(frame, n, 0U);
+    }
+}
+
+/** 收到一条完整 17B 下发帧（已通过帧头/长度定界，是否合法由解码器判断） */
+static void vision_on_frame(const uint8_t *frame, uint32_t now_ms)
+{
+    vision_cmd_t cmd;
+    float yaw_deg;
+    float pitch_deg;
+
+    if (!vision_cmd_decode(frame, VISION_CMD_FRAME_LEN, &cmd))
+    {
+        s_vision_cmd_bad++;
+        return;
+    }
+    s_vision_cmd_ok++;
+    if (!s_vision_link_active)
+    {
+        s_vision_link_active = true;
+        s_vision_fb_started = false;
+        s_vision_warned = false;
+        LOG_I("vision: link up, 13B fb 100Hz; VOFA CSV off (vision off to restore)");
+    }
+    if (!cmd.target_valid)
+    {
+        s_vision_holds++;   /* flag=0 或 depth=0：保持上次目标，绝不把当前角当新目标 */
+        return;
+    }
+    if (s_sine_active)
+    {
+        s_sine_active = false;
+        LOG_I("vision: sine cancelled");
+    }
+    yaw_deg = cmd.yaw_rad * S2_RAD_TO_DEG;
+    pitch_deg = cmd.pitch_rad * S2_RAD_TO_DEG;
+    if (s2_aim_world(yaw_deg, pitch_deg, now_ms, true))
+    {
+        s_vision_targets++;
+    }
+    else if ((!s_vision_warned) ||
+             ((uint32_t)(now_ms - s_vision_warn_ms) >= 1000U))
+    {
+        s_vision_warned = true;
+        s_vision_warn_ms = now_ms;
+        LOG_W("vision: target ignored (axis not ready / limit / no gzero)");
     }
 }
 
@@ -1234,6 +1398,10 @@ static void cmd_gstat(void)
     }
     LOG_I("gim zero: %s base_tilt=%ld mdeg",
           s_world_zero_valid ? "YES" : "NO", to_milli(S2_BASE_TILT_DEG));
+    LOG_I("gim vision: %s ok=%lu bad=%lu tgt=%lu hold=%lu",
+          s_vision_link_active ? "LINK" : "OFF",
+          (unsigned long)s_vision_cmd_ok, (unsigned long)s_vision_cmd_bad,
+          (unsigned long)s_vision_targets, (unsigned long)s_vision_holds);
 }
 
 /**
@@ -2337,6 +2505,7 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
         LOG_I("gtlm: ms,pst,ptgt,pramp,ppos,pvel,ptq,pT,perr,yst,ytgt,yramp,ypos,yvel,ycur,yT,yerr,ycmd,yint,gt,yvest");
         LOG_I("dr: drr <addr> | drw <addr> <float> | drsave (gstop first; addr 32102..32108)");
         LOG_I("sine: sine p|y <ampdeg> <freqHz> <cycles> | sine stop (around current target)");
+        LOG_I("vision: 17B rx auto links, 13B fb 100Hz, VOFA CSV paused | vision off | vision");
     }
     else if ((strcmp(cmd, "stat") == 0) || (strcmp(cmd, "s") == 0))
     {
@@ -2433,56 +2602,148 @@ static void app_cmd_exec(char *line, uint32_t now_ms)
     {
         cmd_sine(arg, now_ms);
     }
+    else if (strcmp(cmd, "vision") == 0)
+    {
+        if ((arg != NULL) && (strcmp(arg, "off") == 0))
+        {
+            if (s_vision_link_active)
+            {
+                s_vision_link_active = false;
+                s_vision_fb_started = false;
+                s_vision_rx_have = 0U;
+                LOG_I("vision: link off; VOFA CSV back");
+            }
+            else
+            {
+                LOG_I("vision: already off");
+            }
+        }
+        else
+        {
+            LOG_I("vision: %s ok=%lu bad=%lu tgt=%lu hold=%lu",
+                  s_vision_link_active ? "LINK" : "OFF",
+                  (unsigned long)s_vision_cmd_ok, (unsigned long)s_vision_cmd_bad,
+                  (unsigned long)s_vision_targets, (unsigned long)s_vision_holds);
+        }
+    }
     else
     {
         LOG_W("cmd: unknown '%s' (try help)", cmd);
     }
 }
 
-/** 轮询串口收到的字节，按行执行命令（非阻塞） */
+/** 文本命令的一个字节（保留原来的行缓冲行为） */
+static void app_cmd_char(uint8_t ch, uint32_t now_ms)
+{
+    if ((ch == '\r') || (ch == '\n'))
+    {
+        if (s_cmd_overflow)
+        {
+            s_cmd_overflow = false;
+            s_cmd_len = 0U;
+            LOG_W("cmd: line too long");
+            return;
+        }
+        if (s_cmd_len == 0U)
+        {
+            return;
+        }
+        s_cmd_line[s_cmd_len] = '\0';
+        s_cmd_len = 0U;
+        app_cmd_exec(s_cmd_line, now_ms);
+    }
+    else if ((ch == '\b') || (ch == 0x7FU))
+    {
+        if (s_cmd_len > 0U)
+        {
+            s_cmd_len--;
+        }
+    }
+    else if ((ch == ' ') || (ch == '\t') ||
+             ((ch >= 0x21U) && (ch <= 0x7EU)))
+    {
+        if (s_cmd_len < (CMD_LINE_MAX - 1U))
+        {
+            s_cmd_line[s_cmd_len] = (char)ch;
+            s_cmd_len++;
+        }
+        else
+        {
+            s_cmd_overflow = true;
+        }
+    }
+}
+
+/**
+ * @brief USART1 字节流分流：识别 27AutoAim 二进制帧，其余仍走文本命令行
+ * @note  17B 下发帧交给 vision_on_frame；13B 反馈帧（本机不发反方向）整帧丢弃。
+ *        候选帧头之后不足整帧的字节不会再漏进文本解析器。
+ */
+static void app_rx_byte(uint8_t ch, uint32_t now_ms)
+{
+    for (;;)
+    {
+        if (s_vision_rx_have == 0U)
+        {
+            if (ch == VISION_HEAD)
+            {
+                s_vision_rx_buf[0] = ch;
+                s_vision_rx_have = 1U;
+                return;
+            }
+            app_cmd_char(ch, now_ms);
+            return;
+        }
+        if (s_vision_rx_have == 1U)
+        {
+            if (ch == VISION_CMD)
+            {
+                s_vision_rx_buf[1] = ch;
+                s_vision_rx_have = 2U;
+                return;
+            }
+            s_vision_rx_have = 0U;
+            app_cmd_char(VISION_HEAD, now_ms);
+            continue;   /* 当前字节可能是新的 0x42，重新处理 */
+        }
+        if (s_vision_rx_have == 2U)
+        {
+            if ((ch == VISION_CMD_LEN_FIELD) || (ch == VISION_FB_LEN_FIELD))
+            {
+                s_vision_rx_buf[2] = ch;
+                s_vision_rx_expect = (ch == VISION_CMD_LEN_FIELD)
+                                   ? (uint8_t)VISION_CMD_FRAME_LEN
+                                   : (uint8_t)VISION_FB_FRAME_LEN;
+                s_vision_rx_have = 3U;
+                return;
+            }
+            s_vision_rx_have = 0U;
+            app_cmd_char(VISION_HEAD, now_ms);
+            app_cmd_char(VISION_CMD, now_ms);
+            continue;   /* 当前字节重新处理 */
+        }
+        s_vision_rx_buf[s_vision_rx_have] = ch;
+        s_vision_rx_have++;
+        if (s_vision_rx_have >= s_vision_rx_expect)
+        {
+            s_vision_rx_have = 0U;
+            if (s_vision_rx_expect == VISION_CMD_FRAME_LEN)
+            {
+                vision_on_frame(s_vision_rx_buf, now_ms);
+            }
+        }
+        return;
+    }
+}
+
+/** 轮询串口收到的字节（非阻塞） */
 static void app_cmd_poll(uint32_t now_ms)
 {
     uint8_t ch;
 
     while (uart_debug_read_byte(&ch))
     {
-        if ((ch == '\r') || (ch == '\n'))
-        {
-            if (s_cmd_overflow)
-            {
-                s_cmd_overflow = false;
-                s_cmd_len = 0U;
-                LOG_W("cmd: line too long");
-                continue;
-            }
-            if (s_cmd_len == 0U)
-            {
-                continue;
-            }
-            s_cmd_line[s_cmd_len] = '\0';
-            s_cmd_len = 0U;
-            app_cmd_exec(s_cmd_line, now_ms);
-        }
-        else if ((ch == '\b') || (ch == 0x7FU))
-        {
-            if (s_cmd_len > 0U)
-            {
-                s_cmd_len--;
-            }
-        }
-        else if ((ch == ' ') || (ch == '\t') ||
-                 ((ch >= 0x21U) && (ch <= 0x7EU)))
-        {
-            if (s_cmd_len < (CMD_LINE_MAX - 1U))
-            {
-                s_cmd_line[s_cmd_len] = (char)ch;
-                s_cmd_len++;
-            }
-            else
-            {
-                s_cmd_overflow = true;
-            }
-        }
+        app_rx_byte(ch, now_ms);
     }
 }
 
@@ -2689,8 +2950,16 @@ void app_run(void)
     /* S2 单轴云台测试：2 ms 一拍，独立于 S3 安全状态机 */
     gimbal_tick(now_ms);
 
-    app_telemetry_tick(now_ms);
-    app_gimbal_telemetry_tick(now_ms);
+    if (s_vision_link_active)
+    {
+        /* 视觉二进制链路：TX 只发 13B 反馈，停发文本遥测（115200 带不动两套） */
+        vision_feedback_tick(now_ms);
+    }
+    else
+    {
+        app_telemetry_tick(now_ms);
+        app_gimbal_telemetry_tick(now_ms);
+    }
 
     uart_debug_poll();
 }

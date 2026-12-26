@@ -88,6 +88,7 @@ set(FW_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/power
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol/referee
+    ${CMAKE_CURRENT_SOURCE_DIR}/modules/protocol/vision
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/terrain
 )
 
@@ -107,6 +108,7 @@ set(FW_SOURCES
     modules/common/crc.c
 
     modules/protocol/referee/frame.c
+    modules/protocol/vision/vision_proto.c
 
     modules/log/log.c
 

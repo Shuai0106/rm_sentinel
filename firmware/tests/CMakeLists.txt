@@ -31,6 +31,7 @@ set(FW_LIB_SOURCES
     ../modules/protocol/referee/frame.c
     ../modules/protocol/referee/decode.c
     ../modules/protocol/referee/state.c
+    ../modules/protocol/vision/vision_proto.c
     ../modules/filter/ramp.c
     ../modules/filter/lpf.c
     ../modules/control/pid.c
@@ -51,6 +52,7 @@ add_library(fw_under_test STATIC ${FW_LIB_SOURCES})
 target_include_directories(fw_under_test PUBLIC
     ../modules/common
     ../modules/protocol/referee
+    ../modules/protocol/vision
     ../modules/filter
     ../modules/control
     ../modules/power
@@ -85,3 +87,4 @@ fw_add_test(test_dji test_dji.c)
 fw_add_test(test_dm test_dm.c)
 fw_add_test(test_drrobot test_drrobot.c)
 fw_add_test(test_motor_config test_motor_config.c)
+fw_add_test(test_vision test_vision.c)
